@@ -4,7 +4,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
-from app.config import DB_PATH, INITIAL_CAPITAL
+from app.config import DB_PATH, INITIAL_CAPITAL, BASE_DIR
 
 def connect() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
@@ -290,6 +290,25 @@ def get_backtest_cache(version_key: str = "v2_upgraded") -> Optional[Dict[str, A
                 row = conn.execute("SELECT * FROM gold_backtest_cache_v2 WHERE version_key='v1_baseline'").fetchone()
 
         if not row:
+            # Check if precomputed JSON exists in data directory
+            cache_file = str(BASE_DIR / "data" / "default_backtest_cache.json")
+            if os.path.exists(cache_file):
+                try:
+                    with open(cache_file, "r") as f:
+                        file_cache = json.load(f)
+                    target_key = "v1_baseline" if version_key in ("v1", "v1_baseline") else "v2_upgraded"
+                    if target_key in file_cache:
+                        item = file_cache[target_key]
+                        save_backtest_cache(item["metrics"], item["trades"], version_key=target_key)
+                        return {
+                            "version_key": target_key,
+                            "generated_at": item.get("generated_at", datetime.now(timezone.utc).isoformat()),
+                            "metrics": item["metrics"],
+                            "trades": item["trades"]
+                        }
+                except Exception:
+                    pass
+
             # Fallback for old callers
             if version_key == "v1":
                 return get_backtest_cache("v1_baseline")

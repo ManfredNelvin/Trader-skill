@@ -155,7 +155,7 @@ def fetch_latest_market_bars(symbol: str = GOLD_SYMBOL) -> Optional[pd.DataFrame
     return None
 
 def generate_synthetic_candles(
-    base_price: float = 2650.0,
+    base_price: float = 3670.0,
     days: int = 30,
     interval_minutes: int = 5,
     seed: int = 42

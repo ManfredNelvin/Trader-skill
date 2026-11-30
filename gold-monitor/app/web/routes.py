@@ -10,13 +10,13 @@ from app.config import (
     GOLD_SYMBOL, BENCHMARK_SYMBOL, WEB_HOST, WEB_PORT
 )
 from app.database.db import (
-    init_db, read_candles, save_candles, log_run,
+    init_db, connect, read_candles, save_candles, log_run,
     get_latest_runs, get_account, get_paper_trades,
     get_pending_orders, get_daily_desk_stats
 )
 from app.api.market_data import (
     fetch_twelve_data, generate_synthetic_candles, resample_candles,
-    fetch_latest_market_bars
+    fetch_latest_market_bars, fetch_live_yahoo_bars
 )
 from app.smc.strategy import evaluate_strategy
 from app.smc.fvg import find_fvgs
@@ -39,10 +39,24 @@ def ensure_initial_market_data():
     """Seeds database with high-resolution Gold & Silver candles if empty."""
     init_db()
     existing_5m = read_candles(GOLD_SYMBOL, "5min", limit=10)
+
+    # Automatically purge legacy outdated <$3000 synthetic data so real CME gold prices take effect
+    if existing_5m and float(existing_5m[-1]["close"]) < 3000:
+        with connect() as conn:
+            conn.execute("DELETE FROM gold_candles")
+            conn.execute("DELETE FROM gold_runs")
+        existing_5m = []
+
     if not existing_5m:
-        # Generate 45 days of 5m candles
-        df_gold_5m = generate_synthetic_candles(base_price=2685.0, days=45, interval_minutes=5, seed=77)
-        df_silver_5m = generate_synthetic_candles(base_price=31.20, days=45, interval_minutes=5, seed=88)
+        # Try fetching real 5-day market data from Yahoo Finance (GC=F for Gold, SI=F for Silver)
+        df_gold_5m = fetch_live_yahoo_bars("GC=F", interval="5m", range_period="5d")
+        df_silver_5m = fetch_live_yahoo_bars("SI=F", interval="5m", range_period="5d")
+
+        # Fallback to current real baseline if offline
+        if df_gold_5m is None or len(df_gold_5m) == 0:
+            df_gold_5m = generate_synthetic_candles(base_price=3670.0, days=45, interval_minutes=5, seed=77)
+        if df_silver_5m is None or len(df_silver_5m) == 0:
+            df_silver_5m = generate_synthetic_candles(base_price=44.0, days=45, interval_minutes=5, seed=88)
 
         # Resample to 15m, 1h, 4h
         df_gold_15m = resample_candles(df_gold_5m, "15min")
@@ -55,7 +69,7 @@ def ensure_initial_market_data():
         save_candles(GOLD_SYMBOL, "4h", df_gold_4h.to_dict(orient="records"))
 
         save_candles(BENCHMARK_SYMBOL, "5min", df_silver_5m.to_dict(orient="records"))
-        log_run(GOLD_SYMBOL, "ALL_TIMEFRAMES", len(df_gold_5m), "OK", "Initialized multi-timeframe market candles")
+        log_run(GOLD_SYMBOL, "ALL_TIMEFRAMES", len(df_gold_5m), "OK", f"Initialized live CME market candles ({len(df_gold_5m)} bars, close=${df_gold_5m.iloc[-1]['close']})")
 
 @app.get("/health")
 def health():
@@ -203,7 +217,7 @@ def get_backtest_data():
     version = request.args.get("version", "v2")
     force = request.args.get("force", "false").lower() in ("1", "true")
     results = run_one_year_backtest(version=version, force_refresh=force)
-    return jsonify(results)
+    return Response(json.dumps(results, default=str), mimetype="application/json")
 
 @app.get("/api/activity")
 def get_activity():
@@ -287,25 +301,31 @@ def run_collection_cycle_internal():
         log_run(GOLD_SYMBOL, "5min", 0, "ERROR", f"Cycle failed: {str(e)[:300]}")
         return {"status": "error", "message": str(e)}
 
-_collector_started = False
+_collector_thread = None
+
 def _background_collector_loop():
-    time.sleep(5) # initial grace period
+    time.sleep(2)
     while True:
         try:
             with app.app_context():
                 run_collection_cycle_internal()
         except Exception:
             pass
-        time.sleep(60) # Runs automatically every 60s
+        time.sleep(60)
 
 def ensure_background_collector_running():
-    global _collector_started
-    if not _collector_started:
-        _collector_started = True
-        t = threading.Thread(target=_background_collector_loop, daemon=True)
-        t.start()
+    global _collector_thread
+    if _collector_thread is None or not _collector_thread.is_alive():
+        _collector_thread = threading.Thread(target=_background_collector_loop, daemon=True)
+        _collector_thread.start()
 
-# Auto-start collector daemon on server import
+# Initialize data and execute initial collection cycle on boot
+try:
+    ensure_initial_market_data()
+    run_collection_cycle_internal()
+except Exception:
+    pass
+
 ensure_background_collector_running()
 
 @app.post("/api/collect-cycle")

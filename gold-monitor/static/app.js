@@ -61,13 +61,13 @@ function initTabs() {
       $("#view-title").textContent = titleMap[tabId] || "Dashboard";
 
       if (tabId === "chart-tab") {
-        loadMarketChart(currentTf);
         setTimeout(() => {
           const container = $("#tv-chart-container");
           if (tvChart && container && container.clientWidth > 0) {
-            tvChart.applyOptions({ width: container.clientWidth });
+            tvChart.applyOptions({ width: container.clientWidth, height: 500 });
             tvChart.timeScale().fitContent();
           }
+          loadMarketChart(currentTf);
         }, 50);
       } else if (tabId === "paper-tab") {
         loadPaperTrading();
@@ -268,6 +268,25 @@ function updateOhlcHeader(bar) {
   }
 }
 
+let chartMarkersPrimitive = null;
+
+function updateCandleMarkers(markers = []) {
+  if (!candleSeries) return;
+  try {
+    if (typeof candleSeries.setMarkers === 'function') {
+      candleSeries.setMarkers(markers);
+    } else if (window.LightweightCharts && typeof window.LightweightCharts.createSeriesMarkers === 'function') {
+      if (chartMarkersPrimitive) {
+        chartMarkersPrimitive.setMarkers(markers);
+      } else if (markers && markers.length > 0) {
+        chartMarkersPrimitive = window.LightweightCharts.createSeriesMarkers(candleSeries, markers);
+      }
+    }
+  } catch (e) {
+    console.warn("Markers warning:", e);
+  }
+}
+
 async function loadMarketChart(timeframe = "5min") {
   try {
     currentTf = timeframe;
@@ -280,6 +299,10 @@ async function loadMarketChart(timeframe = "5min") {
 
     const container = $("#tv-chart-container");
     if (!container) return;
+
+    if (tvChart && container.clientWidth > 0) {
+      tvChart.applyOptions({ width: container.clientWidth, height: 500 });
+    }
 
     // Initialize TradingView Lightweight Charts instance if not yet created
     if (!tvChart && window.LightweightCharts) {
@@ -591,16 +614,20 @@ async function loadMarketChart(timeframe = "5min") {
         }
       }
       markers.sort((a, b) => a.time - b.time);
-      candleSeries.setMarkers(markers);
+      updateCandleMarkers(markers);
     } else if (candleSeries) {
-      candleSeries.setMarkers([]);
+      updateCandleMarkers([]);
     }
 
     // Apply layer visibility filters
     updateChartLayers();
 
     // Auto-fit content to view recent candles nicely
-    tvChart.timeScale().fitContent();
+    setTimeout(() => {
+      if (tvChart) {
+        tvChart.timeScale().fitContent();
+      }
+    }, 50);
 
   } catch (err) {
     console.error("Chart load error:", err);
