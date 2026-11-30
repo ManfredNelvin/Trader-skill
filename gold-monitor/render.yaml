@@ -1,10 +1,11 @@
 services:
   - type: web
     name: gold-smc-monitor
-    env: python
+    runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: python -m app.main web --port $PORT --host 0.0.0.0
+    startCommand: gunicorn -w 1 -b 0.0.0.0:$PORT app.web.routes:app
+    healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.0

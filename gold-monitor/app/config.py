@@ -18,8 +18,8 @@ GOLD_SYMBOL = os.getenv("GOLD_SYMBOL", "XAU/USD")
 BENCHMARK_SYMBOL = os.getenv("BENCHMARK_SYMBOL", "XAG/USD")
 
 # Server
-WEB_HOST = os.getenv("GOLD_WEB_HOST", "127.0.0.1")
-WEB_PORT = int(os.getenv("GOLD_WEB_PORT", "8060"))
+WEB_HOST = os.getenv("GOLD_WEB_HOST", os.getenv("HOST", "0.0.0.0"))
+WEB_PORT = int(os.getenv("PORT", os.getenv("GOLD_WEB_PORT", "8060")))
 
 # Risk & Trading Configuration
 INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "10000.0"))
