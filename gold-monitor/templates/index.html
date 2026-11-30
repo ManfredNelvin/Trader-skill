@@ -89,10 +89,7 @@
       <div class="hero-card">
         <div class="hero-left">
           <div class="gold-badge">GOLD · XAU/USD</div>
-          <div style="display:flex; align-items:center; gap:12px; margin:4px 0;">
-            <div class="hero-price" id="hero-price" style="margin:0;">$0,000.00</div>
-            <button id="btn-edit-price" class="btn-outline-sm" title="Override Live Price" style="font-size:0.75rem; padding:3px 10px; border-radius:4px; cursor:pointer; background:rgba(255,255,255,0.06); color:#cbd5e1; border:1px solid #334155;">✎ Set Live Price</button>
-          </div>
+          <div class="hero-price" id="hero-price">$0,000.00</div>
           <div class="hero-sub" id="hero-sub">Loading multi-timeframe market feeds…</div>
         </div>
         <div class="hero-right">
@@ -762,36 +759,6 @@
           <button id="btn-copy-webhook" class="btn-outline-sm" style="font-size:0.75rem; padding:2px 8px; cursor:pointer;">Copy JSON</button>
         </div>
         <pre id="ticket-webhook-json" style="background:#0c0e14; border:1px solid rgba(255,255,255,0.08); border-radius:6px; padding:12px; font-family:'DM Mono', monospace; font-size:0.75rem; color:#fde047; overflow-x:auto; max-height:100px; margin:0;"></pre>
-      </div>
-    </div>
-  </div>
-
-  <!-- Modal: Manual Live Price Override -->
-  <div id="modal-price-override" style="display:none; position:fixed; inset:0; background:rgba(10,12,18,0.85); backdrop-filter:blur(6px); z-index:9999; align-items:center; justify-content:center;">
-    <div style="background:#161b26; border:1px solid rgba(245,185,66,0.3); border-radius:12px; width:90%; max-width:400px; padding:24px; box-shadow:0 20px 40px rgba(0,0,0,0.6);">
-      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid rgba(255,255,255,0.08); padding-bottom:12px; margin-bottom:16px;">
-        <div>
-          <div style="font-size:0.75rem; letter-spacing:1.5px; color:var(--gold); font-weight:700;">MANUAL PRICE OVERRIDE</div>
-          <h2 style="font-size:1.15rem; margin:4px 0 0; color:#fff;">Set Exact Broker Price</h2>
-        </div>
-        <button id="btn-close-price-modal" style="background:transparent; border:none; color:#888; font-size:1.6rem; cursor:pointer; line-height:1;">&times;</button>
-      </div>
-
-      <p style="font-size:0.8rem; color:#94a3b8; margin:0 0 16px; line-height:1.4;">
-        Apply your broker's exact quote (e.g. TradingView / MT5) to immediately pin the live market price without waiting for API feeds.
-      </p>
-
-      <div style="margin-bottom:20px;">
-        <label style="font-size:0.75rem; color:#888; display:block; margin-bottom:6px; font-weight:600;">LIVE GOLD SPOT PRICE (USD)</label>
-        <div style="position:relative;">
-          <span style="position:absolute; left:12px; top:50%; transform:translateY(-50%); color:var(--gold); font-weight:700; font-size:1.1rem;">$</span>
-          <input type="number" step="0.01" id="input-custom-price" style="width:100%; box-sizing:border-box; background:#0c0e14; border:1px solid rgba(255,255,255,0.15); border-radius:6px; color:#fff; font-family:'DM Mono', monospace; font-size:1.15rem; font-weight:600; padding:10px 12px 10px 28px;" placeholder="3670.50">
-        </div>
-      </div>
-
-      <div style="display:flex; justify-content:flex-end; gap:10px;">
-        <button id="btn-cancel-price-modal" class="btn-outline-sm" style="padding:8px 16px; cursor:pointer;">Cancel</button>
-        <button id="btn-submit-price-override" class="btn-gold" style="padding:8px 18px; cursor:pointer; font-weight:700; background:var(--gold); color:#000; border:none; border-radius:4px;">Apply Price</button>
       </div>
     </div>
   </div>
