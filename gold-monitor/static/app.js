@@ -1398,6 +1398,32 @@ document.addEventListener("DOMContentLoaded", () => {
       if (e.target === modalEl) closeOrderTicketModal();
     });
   }
+
+  // Price Override Modal listeners
+  if ($("#btn-edit-price")) {
+    $("#btn-edit-price").addEventListener("click", openPriceModal);
+  }
+  if ($("#btn-close-price-modal")) {
+    $("#btn-close-price-modal").addEventListener("click", closePriceModal);
+  }
+  if ($("#btn-cancel-price-modal")) {
+    $("#btn-cancel-price-modal").addEventListener("click", closePriceModal);
+  }
+  if ($("#btn-submit-price-override")) {
+    $("#btn-submit-price-override").addEventListener("click", submitPriceOverride);
+  }
+  if ($("#input-custom-price")) {
+    $("#input-custom-price").addEventListener("keydown", e => {
+      if (e.key === "Enter") submitPriceOverride();
+      if (e.key === "Escape") closePriceModal();
+    });
+  }
+  const priceModalEl = $("#modal-price-override");
+  if (priceModalEl) {
+    priceModalEl.addEventListener("click", e => {
+      if (e.target === priceModalEl) closePriceModal();
+    });
+  }
   if ($("#btn-copy-mt5")) {
     $("#btn-copy-mt5").addEventListener("click", () => {
       const code = $("#ticket-mt5-code").textContent;
@@ -1464,6 +1490,49 @@ function playSignalChime() {
     osc.start();
     osc.stop(ctx.currentTime + 0.5);
   } catch (e) {}
+}
+
+// Manual Live Price Override Modal Functions
+function openPriceModal() {
+  const modal = $("#modal-price-override");
+  if (!modal) return;
+  const currentPriceText = $("#hero-price") ? $("#hero-price").textContent.replace(/[^0-9.]/g, "") : "";
+  if ($("#input-custom-price") && currentPriceText) {
+    $("#input-custom-price").value = currentPriceText;
+  }
+  modal.style.display = "flex";
+  setTimeout(() => $("#input-custom-price") && $("#input-custom-price").focus(), 50);
+}
+
+function closePriceModal() {
+  const modal = $("#modal-price-override");
+  if (modal) modal.style.display = "none";
+}
+
+async function submitPriceOverride() {
+  const input = $("#input-custom-price");
+  if (!input || !input.value) return;
+  const price = parseFloat(input.value);
+  if (isNaN(price) || price <= 0) {
+    alert("Please enter a valid price");
+    return;
+  }
+
+  const btn = $("#btn-submit-price-override");
+  if (btn) btn.textContent = "Applying…";
+
+  try {
+    await apiPost("/api/override-price", { price: price });
+    closePriceModal();
+    if ($("#hero-price")) $("#hero-price").textContent = fmtMoney(price);
+    await refreshMarketOverview();
+    if (currentTf) loadMarketChart(currentTf);
+  } catch (err) {
+    console.error("Price override error:", err);
+    alert("Failed to update price: " + err.message);
+  } finally {
+    if (btn) btn.textContent = "Apply Price";
+  }
 }
 
 // Order Ticket Modal Functions
