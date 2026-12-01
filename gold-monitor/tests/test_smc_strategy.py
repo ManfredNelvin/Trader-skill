@@ -330,5 +330,32 @@ class TestGoldSMC(unittest.TestCase):
         self.assertEqual(len(res["pending"]), 0)
         self.assertEqual(len(res["opened"]), 0)
 
+    def test_setup_deduplication(self):
+        """Tests that identical signals on the same candle or entry price are not duplicated."""
+        with connect() as conn:
+            conn.execute("DELETE FROM gold_pending_orders")
+            conn.execute("DELETE FROM gold_paper_trades")
+
+        candle = {
+            "datetime": "2026-11-02T10:00:00Z",
+            "open": 2680.0, "high": 2682.0, "low": 2679.0, "close": 2681.0
+        }
+        signal_result = {
+            "signal": "BULLISH_ENTRY",
+            "session": "LONDON_OPEN_KILLZONE",
+            "trade_plan": {
+                "side": "BUY", "entry_price": 2680.0, "fvg_top": 2682.0,
+                "stop_loss": 2675.0, "take_profit": 2690.0, "rr_ratio": 2.0
+            }
+        }
+        res1 = process_market_candle(candle, signal_result)
+        self.assertEqual(len(res1["opened"]), 1)
+
+        # Call again with the exact same candle/signal (simulating consecutive polling cycles)
+        res2 = process_market_candle(candle, signal_result)
+        self.assertIn("DUPLICATE_SETUP_ALREADY_ACTIVE", res2.get("blocked_reason", ""))
+        self.assertEqual(len(res2["pending"]), 0)
+        self.assertEqual(len(res2["opened"]), 0)
+
 if __name__ == "__main__":
     unittest.main()

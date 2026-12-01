@@ -388,18 +388,38 @@ def process_market_candle(candle: Dict[str, Any], signal_result: Dict[str, Any])
         except Exception:
             pass
 
-        # Check Gate C: Order Spacing & Capacity
+        # Check Gate C: Setup Deduplication & Capacity
+        ce_50 = float(plan["entry_price"])
+        sl = float(plan["stop_loss"])
+        tp = float(plan["take_profit"])
+        side = plan["side"]
+        boundary = float(plan.get("fvg_top" if side == "BUY" else "fvg_bottom") or ce_50)
+
         with connect() as conn:
+            # 1. Prevent duplicate executions for the same candle or active setup
+            existing_setup = conn.execute("""
+                SELECT COUNT(*) FROM gold_pending_orders
+                WHERE symbol=? AND side=? AND (created_time=? OR ABS(entry_ce - ?) < 0.05)
+            """, (GOLD_SYMBOL, side, c_time, ce_50)).fetchone()[0]
+
+            existing_trade = conn.execute("""
+                SELECT COUNT(*) FROM gold_paper_trades
+                WHERE symbol=? AND side=? AND (entry_time=? OR (status='OPEN' AND ABS(stop_loss - ?) < 0.05))
+            """, (GOLD_SYMBOL, side, c_time, sl)).fetchone()[0]
+
+            if existing_setup > 0 or existing_trade > 0:
+                blocked_reason = f"DUPLICATE_SETUP_ALREADY_ACTIVE (Candle {c_time} @ ${ce_50:.2f})"
+                logger.info(f"Signal deduplicated: {blocked_reason}")
+                return {
+                    "closed": closed_events, "opened": opened_events,
+                    "ratchets": ratchet_events, "pending": pending_events,
+                    "blocked_reason": blocked_reason
+                }
+
             current_open = conn.execute("SELECT COUNT(*) FROM gold_paper_trades WHERE status='OPEN'").fetchone()[0]
             existing_pending = conn.execute("SELECT COUNT(*) FROM gold_pending_orders WHERE status='PENDING'").fetchone()[0]
 
         if (current_open + existing_pending) < MAX_OPEN_POSITIONS:
-            ce_50 = float(plan["entry_price"])
-            sl = float(plan["stop_loss"])
-            tp = float(plan["take_profit"])
-            side = plan["side"]
-            boundary = float(plan.get("fvg_top" if side == "BUY" else "fvg_bottom") or ce_50)
-
             risk_dist = abs(ce_50 - sl)
             if risk_dist > 0.20:
                 acct = get_account()
