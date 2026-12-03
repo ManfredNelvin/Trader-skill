@@ -70,21 +70,23 @@ def detect_smt_divergence(
                 if j < 0:
                     break
                 prev_low = gold_lows[j]
+                if curr_low["index"] - prev_low["index"] < 4:
+                    continue
                 gl_curr = float(curr_low["price"])
                 gl_prev = float(prev_low["price"])
 
                 # Gold must form a Lower Low
                 if gl_curr < gl_prev:
-                    # Check Silver (Positively correlated: Silver should hold Higher Low)
+                    # Check Silver (Positively correlated: Silver must strictly hold a Higher Low)
                     if silver_df is not None and len(silver_df) >= 10:
                         sl_curr = get_benchmark_extreme_around(silver_df, curr_low["index"], window=2, is_high=False)
                         sl_prev = get_benchmark_extreme_around(silver_df, prev_low["index"], window=2, is_high=False)
-                        if sl_curr >= sl_prev:
+                        if sl_curr > sl_prev:
                             return {
                                 "has_smt": True,
                                 "type": "BULLISH_SMT",
                                 "asset": "SILVER (XAG/USD)",
-                                "reason": f"BULLISH SMT CONFIRMED: Gold swept lower (${gl_curr:.2f} < ${gl_prev:.2f}) while Silver held higher (${sl_curr:.2f} >= ${sl_prev:.2f})",
+                                "reason": f"BULLISH SMT CONFIRMED: Gold swept lower (${gl_curr:.2f} < ${gl_prev:.2f}) while Silver held strictly higher (${sl_curr:.2f} > ${sl_prev:.2f})",
                                 "gold_swing": f"Lower Low (${gl_curr:.2f} vs ${gl_prev:.2f})",
                                 "benchmark_swing": f"Higher Low (${sl_curr:.2f} vs ${sl_prev:.2f})",
                                 "detail": {
@@ -94,16 +96,16 @@ def detect_smt_divergence(
                                 }
                             }
 
-                    # Check DXY (Inversely correlated: DXY should fail to make a Higher High)
+                    # Check DXY (Inversely correlated: DXY must strictly fail to make a Higher High)
                     if dxy_df is not None and len(dxy_df) >= 10:
                         dxy_curr = get_benchmark_extreme_around(dxy_df, curr_low["index"], window=2, is_high=True)
                         dxy_prev = get_benchmark_extreme_around(dxy_df, prev_low["index"], window=2, is_high=True)
-                        if dxy_curr <= dxy_prev:
+                        if dxy_curr < dxy_prev:
                             return {
                                 "has_smt": True,
                                 "type": "BULLISH_SMT",
                                 "asset": "DXY (US Dollar Index)",
-                                "reason": f"BULLISH SMT CONFIRMED: Gold swept lower (${gl_curr:.2f} < ${gl_prev:.2f}) while DXY failed to push higher ({dxy_curr:.2f} <= {dxy_prev:.2f})",
+                                "reason": f"BULLISH SMT CONFIRMED: Gold swept lower (${gl_curr:.2f} < ${gl_prev:.2f}) while DXY formed Lower High ({dxy_curr:.2f} < {dxy_prev:.2f})",
                                 "gold_swing": f"Lower Low (${gl_curr:.2f} vs ${gl_prev:.2f})",
                                 "benchmark_swing": f"Lower High on DXY ({dxy_curr:.2f} vs {dxy_prev:.2f})",
                                 "detail": {
@@ -122,21 +124,23 @@ def detect_smt_divergence(
                 if j < 0:
                     break
                 prev_high = gold_highs[j]
+                if curr_high["index"] - prev_high["index"] < 4:
+                    continue
                 gh_curr = float(curr_high["price"])
                 gh_prev = float(prev_high["price"])
 
                 # Gold pushed to a Higher High
                 if gh_curr > gh_prev:
-                    # Check Silver (Positively correlated: Silver should form Lower High)
+                    # Check Silver (Positively correlated: Silver must strictly form a Lower High)
                     if silver_df is not None and len(silver_df) >= 10:
                         sh_curr = get_benchmark_extreme_around(silver_df, curr_high["index"], window=2, is_high=True)
                         sh_prev = get_benchmark_extreme_around(silver_df, prev_high["index"], window=2, is_high=True)
-                        if sh_curr <= sh_prev:
+                        if sh_curr < sh_prev:
                             return {
                                 "has_smt": True,
                                 "type": "BEARISH_SMT",
                                 "asset": "SILVER (XAG/USD)",
-                                "reason": f"BEARISH SMT CONFIRMED: Gold pushed higher (${gh_curr:.2f} > ${gh_prev:.2f}) but Silver failed to confirm (${sh_curr:.2f} <= ${sh_prev:.2f})",
+                                "reason": f"BEARISH SMT CONFIRMED: Gold pushed higher (${gh_curr:.2f} > ${gh_prev:.2f}) while Silver formed Lower High (${sh_curr:.2f} < ${sh_prev:.2f})",
                                 "gold_swing": f"Higher High (${gh_curr:.2f} vs ${gh_prev:.2f})",
                                 "benchmark_swing": f"Lower High (${sh_curr:.2f} vs ${sh_prev:.2f})",
                                 "detail": {
@@ -146,16 +150,16 @@ def detect_smt_divergence(
                                 }
                             }
 
-                    # Check DXY (Inversely correlated: DXY should fail to make a Lower Low)
+                    # Check DXY (Inversely correlated: DXY must strictly make a Higher Low)
                     if dxy_df is not None and len(dxy_df) >= 10:
                         dxy_curr = get_benchmark_extreme_around(dxy_df, curr_high["index"], window=2, is_high=False)
                         dxy_prev = get_benchmark_extreme_around(dxy_df, prev_high["index"], window=2, is_high=False)
-                        if dxy_curr >= dxy_prev:
+                        if dxy_curr > dxy_prev:
                             return {
                                 "has_smt": True,
                                 "type": "BEARISH_SMT",
                                 "asset": "DXY (US Dollar Index)",
-                                "reason": f"BEARISH SMT CONFIRMED: Gold pushed higher (${gh_curr:.2f} > ${gh_prev:.2f}) but DXY refused to drop ({dxy_curr:.2f} >= {dxy_prev:.2f})",
+                                "reason": f"BEARISH SMT CONFIRMED: Gold pushed higher (${gh_curr:.2f} > ${gh_prev:.2f}) while DXY formed Higher Low ({dxy_curr:.2f} > {dxy_prev:.2f})",
                                 "gold_swing": f"Higher High (${gh_curr:.2f} vs ${gh_prev:.2f})",
                                 "benchmark_swing": f"Higher Low on DXY ({dxy_curr:.2f} vs {dxy_prev:.2f})",
                                 "detail": {

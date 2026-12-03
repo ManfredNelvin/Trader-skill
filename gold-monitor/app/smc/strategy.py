@@ -13,110 +13,152 @@ from app.config import GOLD_SPREAD_USD, SL_BUFFER_ATR_MULT, MIN_RR_RATIO
 
 def check_three_candles_displacement(df_5m: pd.DataFrame, expected_direction: str = "BULLISH") -> Dict[str, Any]:
     """
-    Checks for 3 consecutive green/red displacement candles and 5M FVG.
-    Scans the recent 12 bars to detect when 3 displacement candles formed a 5M FVG,
-    and whether the FVG remains active and unmitigated / currently retracing to 50% CE.
+    Checks for 3 consecutive green/red displacement candles forming a genuine 5M FVG.
+    Scans the recent 6 bars (30 minutes) so stale pre-killzone impulses do not linger,
+    and requires an actual price imbalance (fvg_formed) with meaningful expansion.
     """
     if df_5m is None or len(df_5m) < 3:
         return {"passed": False, "reason": "Insufficient 5M bars"}
+    if expected_direction not in ("BULLISH", "BEARISH"):
+        return {"passed": False, "reason": "Unknown direction"}
 
     n = len(df_5m)
-    max_lookback = min(15, n)
-    best_candidate = None
+    is_bull = expected_direction == "BULLISH"
+    max_lookback = min(6, n)
 
-    if expected_direction == "BULLISH":
-        for end_idx in range(n - 1, max(1, n - max_lookback), -1):
-            c1 = df_5m.iloc[end_idx - 2]
-            c2 = df_5m.iloc[end_idx - 1]
-            c3 = df_5m.iloc[end_idx]
+    for end_idx in range(n - 1, max(1, n - max_lookback), -1):
+        c1 = df_5m.iloc[end_idx - 2]
+        c2 = df_5m.iloc[end_idx - 1]
+        c3 = df_5m.iloc[end_idx]
 
-            all_green = (c1["close"] > c1["open"]) and (c2["close"] > c2["open"]) and (c3["close"] > c3["open"])
-            displacement = (c3["close"] - c1["open"]) > 0.40  # noticeable displacement
+        if is_bull:
+            all_same_color = (c1["close"] > c1["open"]) and (c2["close"] > c2["open"]) and (c3["close"] > c3["open"])
+            displacement = (c3["close"] - c1["open"]) > 0.40
             fvg_formed = float(c3["low"]) > float(c1["high"])
-            gap_size = float(c3["low"]) - float(c1["high"]) if fvg_formed else 0.0
-
-            if all_green and (fvg_formed or displacement):
-                top = float(c3["low"]) if fvg_formed else float(c3["close"])
-                bottom = float(c1["high"]) if fvg_formed else float(c1["open"])
-                ce_50 = (top + bottom) / 2.0
-
-                bars_since = df_5m.iloc[end_idx:]
-                closed_below = any(bars_since["close"] < bottom) if len(bars_since) > 1 else False
-
-                if not closed_below:
-                    bars_ago = (n - 1) - end_idx
-                    time_label = f" ({bars_ago} bars ago)" if bars_ago > 0 else " (latest closed candles)"
-                    best_candidate = {
-                        "passed": True,
-                        "all_same_color": True,
-                        "fvg_formed": fvg_formed,
-                        "direction": "BULLISH",
-                        "top": top,
-                        "bottom": bottom,
-                        "ce_50": ce_50,
-                        "gap_size": gap_size,
-                        "bars_ago": bars_ago,
-                        "reason": f"5M Bullish Displacement & FVG [{bottom:.2f} - {top:.2f}] (50% CE: ${ce_50:.2f}){time_label}"
-                    }
-                    break
-
-        if best_candidate:
-            return best_candidate
-
-        return {
-            "passed": False,
-            "all_same_color": False,
-            "fvg_formed": False,
-            "reason": "Waiting for 3 straight green expansion candles & 5M Bullish FVG"
-        }
-
-    elif expected_direction == "BEARISH":
-        for end_idx in range(n - 1, max(1, n - max_lookback), -1):
-            c1 = df_5m.iloc[end_idx - 2]
-            c2 = df_5m.iloc[end_idx - 1]
-            c3 = df_5m.iloc[end_idx]
-
-            all_red = (c1["close"] < c1["open"]) and (c2["close"] < c2["open"]) and (c3["close"] < c3["open"])
+            top = float(c3["low"])
+            bottom = float(c1["high"])
+            gap_size = top - bottom
+        else:
+            all_same_color = (c1["close"] < c1["open"]) and (c2["close"] < c2["open"]) and (c3["close"] < c3["open"])
             displacement = (c1["open"] - c3["close"]) > 0.40
             fvg_formed = float(c3["high"]) < float(c1["low"])
-            gap_size = float(c1["low"]) - float(c3["high"]) if fvg_formed else 0.0
+            top = float(c1["low"])
+            bottom = float(c3["high"])
+            gap_size = top - bottom
 
-            if all_red and (fvg_formed or displacement):
-                top = float(c1["low"]) if fvg_formed else float(c1["open"])
-                bottom = float(c3["high"]) if fvg_formed else float(c3["close"])
-                ce_50 = (top + bottom) / 2.0
+        if not (all_same_color and fvg_formed and displacement):
+            continue
 
-                bars_since = df_5m.iloc[end_idx:]
-                closed_above = any(bars_since["close"] > top) if len(bars_since) > 1 else False
+        bars_since = df_5m.iloc[end_idx:]
+        invalidated = (
+            any(bars_since["close"] < bottom) if is_bull else any(bars_since["close"] > top)
+        ) if len(bars_since) > 1 else False
 
-                if not closed_above:
-                    bars_ago = (n - 1) - end_idx
-                    time_label = f" ({bars_ago} bars ago)" if bars_ago > 0 else " (latest closed candles)"
-                    best_candidate = {
-                        "passed": True,
-                        "all_same_color": True,
-                        "fvg_formed": fvg_formed,
-                        "direction": "BEARISH",
-                        "top": top,
-                        "bottom": bottom,
-                        "ce_50": ce_50,
-                        "gap_size": gap_size,
-                        "bars_ago": bars_ago,
-                        "reason": f"5M Bearish Displacement & FVG [{bottom:.2f} - {top:.2f}] (50% CE: ${ce_50:.2f}){time_label}"
-                    }
-                    break
+        if not invalidated:
+            ce_50 = (top + bottom) / 2.0
+            bars_ago = (n - 1) - end_idx
+            time_label = f" ({bars_ago} bars ago)" if bars_ago > 0 else " (latest closed candles)"
+            dir_title = "Bullish" if is_bull else "Bearish"
+            return {
+                "passed": True,
+                "all_same_color": True,
+                "fvg_formed": True,
+                "direction": expected_direction,
+                "top": top,
+                "bottom": bottom,
+                "ce_50": ce_50,
+                "gap_size": gap_size,
+                "bars_ago": bars_ago,
+                "reason": f"5M {dir_title} Displacement & FVG [{bottom:.2f} - {top:.2f}] (50% CE: ${ce_50:.2f}){time_label}"
+            }
 
-        if best_candidate:
-            return best_candidate
+    color_word = "green" if is_bull else "red"
+    dir_title = "Bullish" if is_bull else "Bearish"
+    return {
+        "passed": False,
+        "all_same_color": False,
+        "fvg_formed": False,
+        "reason": f"Waiting for 3 straight {color_word} expansion candles & 5M {dir_title} FVG"
+    }
 
-        return {
-            "passed": False,
-            "all_same_color": False,
-            "fvg_formed": False,
-            "reason": "Waiting for 3 straight red expansion candles & 5M Bearish FVG"
-        }
 
-    return {"passed": False, "reason": "Unknown direction"}
+def _select_structural_sl(
+    side: str,
+    entry_price: float,
+    fvg_edge: float,
+    swings_15m: List[Dict[str, Any]],
+    swings_5m: List[Dict[str, Any]],
+    curr_price: float,
+) -> float:
+    """Anchors SL to the most recent valid intraday structure swing rather than distant Asian extremes."""
+    max_intraday_sl = max(20.0, curr_price * 0.006)
+    is_buy = side == "BUY"
+
+    if is_buy:
+        valid_15m = [s["price"] for s in swings_15m if s["type"] == "LOW" and s["price"] < entry_price - 1.50]
+        base_level = valid_15m[-1] if valid_15m else None
+        if base_level is None or (entry_price - base_level) > max_intraday_sl:
+            valid_5m = [s["price"] for s in swings_5m if s["type"] == "LOW" and s["price"] < fvg_edge and s["price"] < entry_price - 1.50]
+            if valid_5m and (entry_price - valid_5m[-1]) <= max_intraday_sl:
+                base_level = valid_5m[-1]
+            elif base_level is None:
+                base_level = min(fvg_edge - 1.50, entry_price - 3.50)
+        return max(2.20, entry_price - base_level + GOLD_SPREAD_USD)
+
+    valid_15m = [s["price"] for s in swings_15m if s["type"] == "HIGH" and s["price"] > entry_price + 1.50]
+    base_level = valid_15m[-1] if valid_15m else None
+    if base_level is None or (base_level - entry_price) > max_intraday_sl:
+        valid_5m = [s["price"] for s in swings_5m if s["type"] == "HIGH" and s["price"] > fvg_edge and s["price"] > entry_price + 1.50]
+        if valid_5m and (valid_5m[-1] - entry_price) <= max_intraday_sl:
+            base_level = valid_5m[-1]
+        elif base_level is None:
+            base_level = max(fvg_edge + 1.50, entry_price + 3.50)
+    return max(2.20, base_level - entry_price + GOLD_SPREAD_USD)
+
+
+def _build_trade_plan(
+    side: str,
+    disp_check: Dict[str, Any],
+    swings_15m: List[Dict[str, Any]],
+    swings_5m: List[Dict[str, Any]],
+    mitigation_check: Optional[Dict[str, Any]],
+    curr_price: float,
+) -> Optional[Dict[str, Any]]:
+    """Constructs the entry, structural SL, and DOL take-profit plan if R:R meets MIN_RR_RATIO."""
+    entry_price = disp_check["ce_50"]
+    is_buy = side == "BUY"
+    fvg_edge = disp_check["bottom"] if is_buy else disp_check["top"]
+    risk_distance = _select_structural_sl(side, entry_price, fvg_edge, swings_15m, swings_5m, curr_price)
+    sl_price = entry_price - risk_distance if is_buy else entry_price + risk_distance
+
+    if is_buy:
+        recent_highs = [s["price"] for s in swings_15m if s["type"] == "HIGH"]
+        dol_target = max(recent_highs[-3:]) if recent_highs else (entry_price + risk_distance * 2.2)
+        reward_distance = max(risk_distance * 2.0, dol_target - entry_price)
+        dol_target = entry_price + reward_distance
+    else:
+        recent_lows = [s["price"] for s in swings_15m if s["type"] == "LOW"]
+        dol_target = min(recent_lows[-3:]) if recent_lows else (entry_price - risk_distance * 2.2)
+        reward_distance = max(risk_distance * 2.0, entry_price - dol_target)
+        dol_target = entry_price - reward_distance
+
+    rr_ratio = reward_distance / risk_distance
+    if rr_ratio < MIN_RR_RATIO:
+        return None
+
+    return {
+        "side": side,
+        "entry_price": round(entry_price, 2),
+        "stop_loss": round(sl_price, 2),
+        "take_profit": round(dol_target, 2),
+        "risk_usd_per_oz": round(risk_distance, 2),
+        "reward_usd_per_oz": round(reward_distance, 2),
+        "rr_ratio": round(rr_ratio, 2),
+        "fvg_top": round(disp_check["top"], 2),
+        "fvg_bottom": round(disp_check["bottom"], 2),
+        "ce_50": round(disp_check["ce_50"], 2),
+        "mitigated_htf_fvg": mitigation_check["fvg"]["id"] if mitigation_check else "HTF_ZONE",
+    }
 
 def evaluate_strategy(
     df_4h: pd.DataFrame,
@@ -187,106 +229,28 @@ def evaluate_strategy(
 
     allowed_by_news = news_info["allowed_to_trade"]
 
-    if is_bullish_bias:
-        # Step 3: HTF Mitigation
-        mitigation_check = check_htf_fvg_mitigation(curr_price, htf_fvgs, expected_type="BULLISH")
+    if is_bullish_bias or is_bearish_bias:
+        bias_dir = "BULLISH" if is_bullish_bias else "BEARISH"
+        side = "BUY" if is_bullish_bias else "SELL"
+        ema_50 = flow_4h["ema_50"]
+
+        mitigation_check = check_htf_fvg_mitigation(curr_price, htf_fvgs, expected_type=bias_dir)
         htf_mitigated = mitigation_check is not None and mitigation_check["is_mitigated"]
+        smt_passed = smt_info["has_smt"] and smt_info["type"] == f"{bias_dir}_SMT"
+        disp_check = check_three_candles_displacement(df_5m, expected_direction=bias_dir)
 
-        # Step 4: SMT Check
-        smt_passed = smt_info["has_smt"] and smt_info["type"] == "BULLISH_SMT"
-
-        # Step 5: 5M 3 straight green candles displacement
-        disp_check = check_three_candles_displacement(df_5m, expected_direction="BULLISH")
-
-        gates.append({"gate": "1. 4H Macro Trend", "status": "PASS", "detail": f"4H Bullish (EMA50: {flow_4h['ema_50']:.2f})"})
+        gates.append({"gate": "1. 4H Macro Trend", "status": "PASS", "detail": f"4H {bias_dir.title()} (EMA50: {ema_50:.2f})"})
         gates.append({"gate": "2. 1H & 15M Order Flow", "status": "PASS", "detail": f"1H: {trend_1h} · 15M: {trend_15m} (Respected & Aligned with 4H)"})
-        gates.append({"gate": "3. 4H/1H FVG Retracement (Internal Liquidity)", "status": "PASS" if htf_mitigated else "WAITING", "detail": mitigation_check["detail"] if htf_mitigated else "Waiting for price to retrace into 4H/1H Bullish FVG"})
+        gates.append({"gate": "3. 4H/1H FVG Retracement (Internal Liquidity)", "status": "PASS" if htf_mitigated else "WAITING", "detail": mitigation_check["detail"] if htf_mitigated else f"Waiting for price to retrace into 4H/1H {bias_dir.title()} FVG"})
         gates.append({"gate": "4. SMT Divergence Reversal", "status": "PASS" if smt_passed else "WAITING", "detail": smt_info["reason"]})
         gates.append({"gate": "5. 5M 3-Candle Displacement & FVG", "status": "PASS" if disp_check["passed"] else "WAITING", "detail": disp_check["reason"]})
         gates.append({"gate": "6. Session Killzone", "status": "PASS" if session_info["allowed_to_trade"] else "FILTERED", "detail": session_info["reason"]})
         gates.append({"gate": "7. Tier-1 USD News Blackout", "status": "FILTERED" if news_info["in_blackout"] else "PASS", "detail": news_info["reason"]})
 
         if htf_mitigated and smt_passed and disp_check["passed"] and session_info["allowed_to_trade"] and allowed_by_news:
-            entry_price = disp_check["ce_50"]
-            recent_lows = [s["price"] for s in swings_15m if s["type"] == "LOW"]
-            if not recent_lows:
-                recent_lows = [s["price"] for s in swings_5m if s["type"] == "LOW"]
-            base_low = min(recent_lows[-2:]) if recent_lows else (entry_price - 3.5)
-            # Minimum $2.20 stop distance on Gold to survive normal intra-session noise and spread
-            risk_distance = max(2.20, entry_price - base_low + GOLD_SPREAD_USD)
-            sl_price = entry_price - risk_distance
-
-            recent_highs = [s["price"] for s in swings_15m if s["type"] == "HIGH"]
-            dol_high = max(recent_highs[-3:]) if recent_highs else (entry_price + risk_distance * 2.2)
-            reward_distance = max(risk_distance * 2.0, dol_high - entry_price)
-            dol_target = entry_price + reward_distance
-            rr_ratio = reward_distance / risk_distance
-
-            if rr_ratio >= MIN_RR_RATIO:
-                setup_signal = "BULLISH_ENTRY"
-                trade_plan = {
-                    "side": "BUY",
-                    "entry_price": round(entry_price, 2),
-                    "stop_loss": round(sl_price, 2),
-                    "take_profit": round(dol_target, 2),
-                    "risk_usd_per_oz": round(risk_distance, 2),
-                    "reward_usd_per_oz": round(reward_distance, 2),
-                    "rr_ratio": round(rr_ratio, 2),
-                    "fvg_top": round(disp_check["top"], 2),
-                    "fvg_bottom": round(disp_check["bottom"], 2),
-                    "ce_50": round(disp_check["ce_50"], 2),
-                    "mitigated_htf_fvg": mitigation_check["fvg"]["id"] if mitigation_check else "HTF_ZONE"
-                }
-
-    elif is_bearish_bias:
-        # Step 3: HTF Mitigation
-        mitigation_check = check_htf_fvg_mitigation(curr_price, htf_fvgs, expected_type="BEARISH")
-        htf_mitigated = mitigation_check is not None and mitigation_check["is_mitigated"]
-
-        # Step 4: SMT Check
-        smt_passed = smt_info["has_smt"] and smt_info["type"] == "BEARISH_SMT"
-
-        # Step 5: 5M 3 straight red candles displacement
-        disp_check = check_three_candles_displacement(df_5m, expected_direction="BEARISH")
-
-        gates.append({"gate": "1. 4H Macro Trend", "status": "PASS", "detail": f"4H Bearish (EMA50: {flow_4h['ema_50']:.2f})"})
-        gates.append({"gate": "2. 1H & 15M Order Flow", "status": "PASS", "detail": f"1H: {trend_1h} · 15M: {trend_15m} (Respected & Aligned with 4H)"})
-        gates.append({"gate": "3. 4H/1H FVG Retracement (Internal Liquidity)", "status": "PASS" if htf_mitigated else "WAITING", "detail": mitigation_check["detail"] if htf_mitigated else "Waiting for price to retrace into 4H/1H Bearish FVG"})
-        gates.append({"gate": "4. SMT Divergence Reversal", "status": "PASS" if smt_passed else "WAITING", "detail": smt_info["reason"]})
-        gates.append({"gate": "5. 5M 3-Candle Displacement & FVG", "status": "PASS" if disp_check["passed"] else "WAITING", "detail": disp_check["reason"]})
-        gates.append({"gate": "6. Session Killzone", "status": "PASS" if session_info["allowed_to_trade"] else "FILTERED", "detail": session_info["reason"]})
-        gates.append({"gate": "7. Tier-1 USD News Blackout", "status": "FILTERED" if news_info["in_blackout"] else "PASS", "detail": news_info["reason"]})
-
-        if htf_mitigated and smt_passed and disp_check["passed"] and session_info["allowed_to_trade"] and allowed_by_news:
-            entry_price = disp_check["ce_50"]
-            recent_highs = [s["price"] for s in swings_15m if s["type"] == "HIGH"]
-            if not recent_highs:
-                recent_highs = [s["price"] for s in swings_5m if s["type"] == "HIGH"]
-            base_high = max(recent_highs[-2:]) if recent_highs else (entry_price + 3.5)
-            risk_distance = max(2.20, base_high - entry_price + GOLD_SPREAD_USD)
-            sl_price = entry_price + risk_distance
-
-            recent_lows = [s["price"] for s in swings_15m if s["type"] == "LOW"]
-            dol_low = min(recent_lows[-3:]) if recent_lows else (entry_price - risk_distance * 2.2)
-            reward_distance = max(risk_distance * 2.0, entry_price - dol_low)
-            dol_target = entry_price - reward_distance
-            rr_ratio = reward_distance / risk_distance
-
-            if rr_ratio >= MIN_RR_RATIO:
-                setup_signal = "BEARISH_ENTRY"
-                trade_plan = {
-                    "side": "SELL",
-                    "entry_price": round(entry_price, 2),
-                    "stop_loss": round(sl_price, 2),
-                    "take_profit": round(dol_target, 2),
-                    "risk_usd_per_oz": round(risk_distance, 2),
-                    "reward_usd_per_oz": round(reward_distance, 2),
-                    "rr_ratio": round(rr_ratio, 2),
-                    "fvg_top": round(disp_check["top"], 2),
-                    "fvg_bottom": round(disp_check["bottom"], 2),
-                    "ce_50": round(disp_check["ce_50"], 2),
-                    "mitigated_htf_fvg": mitigation_check["fvg"]["id"] if mitigation_check else "HTF_ZONE"
-                }
+            trade_plan = _build_trade_plan(side, disp_check, swings_15m, swings_5m, mitigation_check, curr_price)
+            if trade_plan:
+                setup_signal = f"{bias_dir}_ENTRY"
 
     else:
         disp_bull = check_three_candles_displacement(df_5m, expected_direction="BULLISH")

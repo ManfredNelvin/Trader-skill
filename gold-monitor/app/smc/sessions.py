@@ -43,10 +43,12 @@ def get_session_info(dt: datetime, v2_rules: bool = False) -> Dict[str, Any]:
     is_sydney = (time(21, 0) <= t <= time(23, 59, 59)) and weekday < 5
 
     if not v2_rules:
-        in_london_legacy = (LONDON_START <= t <= LONDON_END) and weekday < 5
+        in_london_legacy = (LONDON_START <= t <= LONDON_END) and weekday < 5 and not in_london_blackout
         in_ny_legacy = (NY_START <= t <= NY_END) and weekday < 5
         session_name = "OFF_HOURS"
-        if in_london_legacy:
+        if in_london_blackout:
+            session_name = "LONDON_OPEN_BLACKOUT (12:30-1:45 PM IST)"
+        elif in_london_legacy:
             session_name = "LONDON_OPEN_KILLZONE"
         elif in_ny_legacy:
             session_name = "NEW_YORK_AM_KILLZONE"
@@ -57,9 +59,14 @@ def get_session_info(dt: datetime, v2_rules: bool = False) -> Dict[str, Any]:
         elif time(15, 30) < t < time(21, 0):
             session_name = "NY_PM_SESSION"
 
-        is_active_kz = in_london_legacy or in_ny_legacy
-        allowed_to_trade = is_active_kz if USE_KILLZONES else not is_weekend
-        reason = f"Active in {session_name}" if allowed_to_trade else ("Weekend closed" if is_weekend else "Outside London/NY Killzones")
+        is_active_kz = (in_london_legacy or in_ny_legacy) and not in_london_blackout
+        allowed_to_trade = is_active_kz if USE_KILLZONES else (not is_weekend and not in_london_blackout)
+        if in_london_blackout:
+            reason = "AVOID_LONDON_OPEN: 12:30 PM - 1:45 PM IST Judas swing manipulation trap window"
+        elif allowed_to_trade:
+            reason = f"Active in {session_name}"
+        else:
+            reason = "Weekend closed" if is_weekend else "Outside London/NY Killzones"
     else:
         session_name = "OFF_HOURS"
         if in_london_blackout:

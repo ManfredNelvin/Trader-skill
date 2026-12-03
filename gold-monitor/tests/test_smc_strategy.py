@@ -1,11 +1,17 @@
 """Unit tests for Gold SMC Strategy Application."""
+import os
+import tempfile
 import unittest
 import pandas as pd
 from datetime import datetime, timezone
+import app.config as app_config
+import app.database.db as app_db
 from app.smc.structure import find_swings, analyze_order_flow
 from app.smc.fvg import find_fvgs, check_htf_fvg_mitigation
 from app.smc.smt import detect_smt_divergence
-from app.smc.strategy import check_three_candles_displacement, evaluate_strategy
+from app.smc.strategy import (
+    check_three_candles_displacement, evaluate_strategy, _select_structural_sl
+)
 from app.smc.sessions import get_session_info
 from app.smc.news import check_economic_news_blackout, is_first_friday
 from app.paper_trading.engine import (
@@ -18,6 +24,21 @@ from app.database.db import (
 )
 
 class TestGoldSMC(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp_dir = tempfile.TemporaryDirectory()
+        cls._orig_config_db = app_config.DB_PATH
+        cls._orig_db_path = app_db.DB_PATH
+        test_db = os.path.join(cls._tmp_dir.name, "test_gold_smc.db")
+        app_config.DB_PATH = test_db
+        app_db.DB_PATH = test_db
+
+    @classmethod
+    def tearDownClass(cls):
+        app_config.DB_PATH = cls._orig_config_db
+        app_db.DB_PATH = cls._orig_db_path
+        cls._tmp_dir.cleanup()
 
     def setUp(self):
         init_db()
@@ -356,6 +377,130 @@ class TestGoldSMC(unittest.TestCase):
         self.assertIn("DUPLICATE_SETUP_ALREADY_ACTIVE", res2.get("blocked_reason", ""))
         self.assertEqual(len(res2["pending"]), 0)
         self.assertEqual(len(res2["opened"]), 0)
+
+    def test_london_open_blackout_blocks_judas_window(self):
+        """Tests that 07:00-08:15 UTC London Open manipulation trap is filtered."""
+        judas_time = datetime(2026, 12, 1, 7, 10, tzinfo=timezone.utc)
+        info = get_session_info(judas_time)
+        self.assertFalse(info["allowed_to_trade"])
+        self.assertTrue(info["in_london_blackout"])
+        self.assertIn("AVOID_LONDON_OPEN", info["reason"])
+
+        clean_london = datetime(2026, 12, 1, 8, 20, tzinfo=timezone.utc)
+        info_ok = get_session_info(clean_london)
+        self.assertTrue(info_ok["allowed_to_trade"])
+        self.assertEqual(info_ok["session"], "LONDON_OPEN_KILLZONE")
+
+    def test_breakeven_ratchet_at_one_r(self):
+        """Tests that reaching +1.0R ratchets SL to Breakeven (+spread) instead of taking a -1R loss."""
+        with connect() as conn:
+            conn.execute("DELETE FROM gold_pending_orders")
+            conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("""
+                INSERT INTO gold_paper_trades (
+                    symbol, side, status, entry_time, entry_price, units,
+                    stop_loss, take_profit, risk_usd, setup_details,
+                    initial_stop_loss, highest_r_reached, created_at
+                )
+                VALUES ('XAU/USD', 'BUY', 'OPEN', '2026-12-01T08:20:00Z', 3670.0, 5.0,
+                        3650.0, 3710.0, 100.0, '{}', 3650.0, 0.0, datetime('now'))
+            """)
+
+        # +1.05R move: entry=3670, risk=20 -> high=3691.0 (+21.0 = +1.05R)
+        candle_be = {
+            "datetime": "2026-12-01T12:30:00Z",
+            "open": 3685.0, "high": 3691.0, "low": 3684.0, "close": 3689.0
+        }
+        res = process_market_candle(candle_be, signal_result={})
+        self.assertEqual(len(res["ratchets"]), 1)
+        self.assertAlmostEqual(res["ratchets"][0]["new_sl"], 3670.0 + app_config.GOLD_SPREAD_USD, places=2)
+
+        # Pullback stops out at breakeven instead of -1R
+        candle_pullback = {
+            "datetime": "2026-12-01T15:15:00Z",
+            "open": 3675.0, "high": 3676.0, "low": 3640.0, "close": 3645.0
+        }
+        res_exit = process_market_candle(candle_pullback, signal_result={})
+        self.assertEqual(len(res_exit["closed"]), 1)
+        self.assertEqual(res_exit["closed"][0]["reason"], "TRAILING_STOP_LOCK")
+        self.assertGreaterEqual(res_exit["closed"][0]["pnl"], 0.0)
+
+    def test_boundary_fill_recalculates_units_to_cap_risk(self):
+        """Tests that early fill at fvg_boundary shrinks units so hitting SL stays near -1.00R."""
+        with connect() as conn:
+            conn.execute("DELETE FROM gold_pending_orders")
+            conn.execute("DELETE FROM gold_paper_trades")
+
+        candle = {
+            "datetime": "2026-12-01T08:30:00Z",
+            "open": 3674.0, "high": 3675.0, "low": 3668.9, "close": 3669.8
+        }
+        signal_result = {
+            "signal": "BULLISH_ENTRY",
+            "session": "LONDON_OPEN_KILLZONE",
+            "trade_plan": {
+                "side": "BUY", "entry_price": 3667.35, "fvg_top": 3670.70,
+                "fvg_bottom": 3664.00, "stop_loss": 3650.00, "take_profit": 3702.05, "rr_ratio": 2.0
+            }
+        }
+        res1 = process_market_candle(candle, signal_result)
+        self.assertEqual(len(res1["opened"]), 1)
+        self.assertAlmostEqual(res1["opened"][0]["price"], 3670.70, places=2)
+
+        # Hit stop loss
+        sl_candle = {
+            "datetime": "2026-12-01T15:15:00Z",
+            "open": 3655.0, "high": 3656.0, "low": 3649.0, "close": 3649.5
+        }
+        res2 = process_market_candle(sl_candle, signal_result={})
+        self.assertEqual(len(res2["closed"]), 1)
+        self.assertAlmostEqual(res2["closed"][0]["r"], -1.0, places=2)
+
+    def test_displacement_requires_real_fvg(self):
+        """Tests that 3 green candles without a real imbalance gap (c3.low <= c1.high) do not pass."""
+        no_gap_candles = pd.DataFrame([
+            {"datetime": "2026-12-01T06:35:00Z", "open": 3664.0, "high": 3669.9, "low": 3662.6, "close": 3667.4},
+            {"datetime": "2026-12-01T06:40:00Z", "open": 3667.4, "high": 3667.8, "low": 3662.5, "close": 3667.8},
+            {"datetime": "2026-12-01T06:45:00Z", "open": 3667.7, "high": 3673.1, "low": 3667.5, "close": 3670.7},
+        ])
+        disp = check_three_candles_displacement(no_gap_candles, expected_direction="BULLISH")
+        self.assertFalse(disp["passed"])
+        self.assertFalse(disp["fvg_formed"])
+
+    def test_smt_rejects_equal_lows(self):
+        """Tests that identical benchmark lows (Silver flat) do not pass as Bullish SMT."""
+        gold_df = pd.DataFrame([
+            {"datetime": f"2026-12-01T05:{i*5:02d}:00Z", "open": 3660.0, "high": 3662.0, "low": 3658.0, "close": 3661.0}
+            for i in range(12)
+        ] + [
+            {"datetime": f"2026-12-01T06:{i*5:02d}:00Z", "open": 3660.0, "high": 3662.0, "low": 3658.0, "close": 3661.0}
+            for i in range(12)
+        ])
+        gold_df.loc[4, "low"] = 3655.0
+        gold_df.loc[18, "low"] = 3650.0  # Lower Low on Gold
+
+        silver_df = pd.DataFrame([
+            {"datetime": dt, "open": 43.60, "high": 43.70, "low": 43.58, "close": 43.65}
+            for dt in gold_df["datetime"]
+        ])
+        silver_df.loc[4, "low"] = 43.53
+        silver_df.loc[18, "low"] = 43.53  # Equal low -> NOT divergence
+
+        smt = detect_smt_divergence(gold_df, silver_df)
+        self.assertFalse(smt["has_smt"])
+
+    def test_structural_sl_ignores_distant_asian_low(self):
+        """Tests that SL anchors to recent setup swing low ($3650) rather than distant earlier low ($3637.9)."""
+        swings_15m = [
+            {"type": "LOW", "price": 3637.9, "datetime": "2026-12-01T03:15:00Z"},
+            {"type": "LOW", "price": 3650.0, "datetime": "2026-12-01T06:00:00Z"},
+        ]
+        risk_dist = _select_structural_sl(
+            side="BUY", entry_price=3667.35, fvg_edge=3664.0,
+            swings_15m=swings_15m, swings_5m=[], curr_price=3670.0
+        )
+        # Should use 3650.0 (distance = 17.35 + spread 0.25 = 17.60), NOT 3637.9
+        self.assertAlmostEqual(risk_dist, 17.60, places=2)
 
 if __name__ == "__main__":
     unittest.main()
