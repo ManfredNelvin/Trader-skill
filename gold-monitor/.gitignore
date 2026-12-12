@@ -11,3 +11,4 @@ logs/
 *.exe
 cloudflared.exe
 .venv/
+data/dukascopy/

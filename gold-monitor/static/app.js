@@ -915,60 +915,24 @@ async function loadBacktestData(version = currentBacktestVersion, force = false)
       // Populate Comparison Matrix Table
       const tbody = $("#comparison-tbody");
       if (tbody) {
-        tbody.innerHTML = `
-          <tr>
-            <td><b>Win Rate</b></td>
-            <td>${v1m.win_rate_pct}%</td>
-            <td class="text-green"><b>${v2m.win_rate_pct}%</b></td>
-            <td class="text-green"><b>+${c.win_rate_delta}% 🟢</b></td>
-          </tr>
-          <tr>
-            <td><b>Net Annual Return</b></td>
-            <td>${v1m.return_pct >= 0 ? '+' : ''}${v1m.return_pct}%</td>
-            <td class="text-green"><b>+${v2m.return_pct}%</b></td>
-            <td class="text-green"><b>+${c.return_pct_delta}% 🟢</b></td>
-          </tr>
-          <tr>
-            <td><b>Profit Factor (Gross Win / Gross Loss)</b></td>
-            <td>${v1m.profit_factor.toFixed(2)}</td>
-            <td class="text-green"><b>${v2m.profit_factor.toFixed(2)}</b></td>
-            <td class="text-green"><b>+${c.profit_factor_delta} 🟢</b></td>
-          </tr>
-          <tr>
-            <td><b>Total Trades Executed</b></td>
-            <td>${v1m.total_trades} Trades</td>
-            <td class="text-gold"><b>${v2m.total_trades} Trades</b></td>
-            <td class="text-green">Higher Quality / Noise Filtered (${c.trades_delta} trades) 🟢</td>
-          </tr>
-          <tr>
-            <td><b>Max Drawdown Dip</b></td>
-            <td class="text-red">${v1m.max_drawdown_pct}%</td>
-            <td class="text-green"><b>${v2m.max_drawdown_pct}%</b></td>
-            <td class="text-green"><b>${c.max_dd_delta}% (Reduced Risk) 🟢</b></td>
-          </tr>
-          <tr>
-            <td><b>Stop Loss Model</b></td>
-            <td>Fixed Stop Loss (100% loss on pullbacks)</td>
-            <td class="text-gold"><b>Step-Ladder Trailing SL (+1R/BE, +2R/+1R)</b></td>
-            <td class="text-green">Protects Running Capital 🟢</td>
-          </tr>
-          <tr>
-            <td><b>Session Windows</b></td>
-            <td>London (07-10 UTC) & NY (12:30-15:30 UTC)</td>
-            <td class="text-gold"><b>All 4 Sessions (Avoids 12:30-1:45 PM IST)</b></td>
-            <td class="text-green">Eliminates Judas Swing Traps 🟢</td>
-          </tr>
-          <tr>
-            <td><b>Order Block & Trendline Confluence</b></td>
-            <td>HTF FVG Only</td>
-            <td class="text-gold"><b>15M/1H/4H Order Blocks + 15M Trendline</b></td>
-            <td class="text-green">High-Probability POI Confluence 🟢</td>
-          </tr>
-        `;
+        const num = (v, d = 2) => (v === null || v === undefined) ? "n/a" : Number(v).toFixed(d);
+        const signed = (v, d = 2, suffix = "") => (v === null || v === undefined) ? "n/a" : `${v > 0 ? "+" : ""}${Number(v).toFixed(d)}${suffix}`;
+        const tone = (v, higherIsBetter = true) => (v === null || v === undefined || v === 0) ? "" : ((v > 0) === higherIsBetter ? "text-green" : "text-red");
+        const row = (label, a, b, d, cls) => `<tr><td><b>${label}</b></td><td>${a}</td><td>${b}</td><td class="${cls}">${d}</td></tr>`;
+        tbody.innerHTML = [
+          row("Win Rate", `${v1m.win_rate_pct}%`, `${v2m.win_rate_pct}%`, signed(c.win_rate_delta, 1, "%"), tone(c.win_rate_delta)),
+          row("Average R per Trade", `${num(v1m.average_r_multiple)}R`, `${num(v2m.average_r_multiple)}R`, signed(c.avg_r_delta, 2, "R"), tone(c.avg_r_delta)),
+          row("Net Return", `${signed(v1m.return_pct, 2, "%")}`, `${signed(v2m.return_pct, 2, "%")}`, signed(c.return_pct_delta, 2, "%"), tone(c.return_pct_delta)),
+          row("Profit Factor", num(v1m.profit_factor), num(v2m.profit_factor), signed(c.profit_factor_delta), tone(c.profit_factor_delta)),
+          row("Total Trades", v1m.total_trades, v2m.total_trades, signed(c.trades_delta, 0), ""),
+          row("Max Drawdown", `${v1m.max_drawdown_pct}%`, `${v2m.max_drawdown_pct}%`, signed(c.max_dd_delta, 1, "%"), tone(c.max_dd_delta, false)),
+          row("Stop Loss Model", "Fixed stop and target", "Step-ladder trailing stop (BE at +1R)", "", ""),
+          row("Entry Rules", "Same live rules", "Same live rules", "", ""),
+        ].join("");
       }
 
       if (activeBadge) {
-        activeBadge.textContent = "COMPARING: V1 BASELINE VS V2 UPGRADED (DELTA IMPROVEMENT MATRIX)";
+        activeBadge.textContent = "COMPARING: V1 FIXED SL VS V2 TRAILING SL (SAME ENTRIES, REAL DATA)";
       }
 
       // Display V2 as primary active view
@@ -991,8 +955,8 @@ async function loadBacktestData(version = currentBacktestVersion, force = false)
 
       if (activeBadge) {
         activeBadge.textContent = version === "v2" 
-          ? "ACTIVE: V2 ADVANCED INSTITUTIONAL ($500 CAPITAL · 1% RISK · STEP TRAILING SL · NO 12:30-1:45 PM IST)"
-          : "ACTIVE: V1 BASELINE 6-GATE (+19.4% RETURN · FIXED SL · LEGACY KILLZONES)";
+          ? "ACTIVE: V2 · STEP-LADDER TRAILING SL · REAL DUKASCOPY BID/ASK DATA"
+          : "ACTIVE: V1 · FIXED SL/TP · REAL DUKASCOPY BID/ASK DATA";
       }
       if ($("#bt-report-title")) {
         $("#bt-report-title").textContent = m.title || "1-Year Historical Backtest Report";
@@ -1018,11 +982,12 @@ function updateBacktestKpiDisplay(m) {
 
   $("#bt-winrate").textContent = `${m.win_rate_pct}%`;
   $("#bt-winloss").textContent = `${m.winning_trades} Wins / ${m.losing_trades} Losses${m.breakeven_trades ? ` (${m.breakeven_trades} BE)` : ''}`;
-  $("#bt-pf").textContent = m.profit_factor.toFixed(2);
+  $("#bt-pf").textContent = m.profit_factor === null || m.profit_factor === undefined ? "n/a" : m.profit_factor.toFixed(2);
   $("#bt-maxdd").textContent = `${m.max_drawdown_pct}%`;
   $("#bt-maxdd-usd").textContent = fmtMoney(m.max_drawdown_usd) + " Max Dip";
-  $("#bt-avgr").textContent = `${m.average_r_multiple.toFixed(2)}R`;
-  $("#bt-sharpe").textContent = m.sharpe_ratio.toFixed(2);
+  const ci = m.average_r_ci95;
+  $("#bt-avgr").textContent = `${m.average_r_multiple.toFixed(2)}R` + (ci ? ` (95%: ${ci[0].toFixed(2)} to ${ci[1].toFixed(2)})` : "");
+  $("#bt-sharpe").textContent = m.sharpe_ratio === null || m.sharpe_ratio === undefined ? "n/a" : m.sharpe_ratio.toFixed(2);
   $("#bt-trades").textContent = m.total_trades;
 }
 

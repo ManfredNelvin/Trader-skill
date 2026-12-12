@@ -4,7 +4,7 @@ import json
 import time
 import threading
 import pandas as pd
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from flask import Flask, render_template, jsonify, request, Response, stream_with_context
 from app.config import (
     GOLD_SYMBOL, BENCHMARK_SYMBOL, WEB_HOST, WEB_PORT
@@ -12,17 +12,17 @@ from app.config import (
 from app.database.db import (
     init_db, connect, read_candles, save_candles, log_run,
     get_latest_runs, get_account, get_paper_trades,
-    get_pending_orders, get_daily_desk_stats
+    get_pending_orders, get_daily_desk_stats, get_engine_state, set_engine_state
 )
-from app.api.market_data import (
-    fetch_twelve_data, generate_synthetic_candles, resample_candles,
-    fetch_latest_market_bars, fetch_live_yahoo_bars
-)
+from app.api.market_data import resample_candles, fetch_live_yahoo_bars
+from app.api.spot_feed import fetch_spot_bars
+from app.api.live_store import PRICE_BASIS, save_gold_timeframes as _save_gold_timeframes, switch_to_spot_if_needed as _switch_to_spot_if_needed
+from app.config import TWELVE_DATA_API_KEY, RUN_COLLECTOR_IN_WEB
 from app.smc.strategy import evaluate_strategy
 from app.smc.fvg import find_fvgs
 from app.smc.news import check_economic_news_blackout
 from app.paper_trading.engine import (
-    process_market_candle, get_performance_summary,
+    process_market_candle, process_closed_candles, get_performance_summary,
     calculate_forex_order_ticket
 )
 from app.backtest.runner import run_one_year_backtest
@@ -36,40 +36,24 @@ app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
 def ensure_initial_market_data():
-    """Seeds database with high-resolution Gold & Silver candles if empty."""
+    """Seeds the database with real spot Gold & Silver 5M candles if empty. Never seeds fake candles."""
     init_db()
-    existing_5m = read_candles(GOLD_SYMBOL, "5min", limit=10)
+    if not _switch_to_spot_if_needed():
+        return
+    if read_candles(GOLD_SYMBOL, "5min", limit=1):
+        return
 
-    # Automatically purge legacy outdated <$3000 synthetic data so real CME gold prices take effect
-    if existing_5m and float(existing_5m[-1]["close"]) < 3000:
-        with connect() as conn:
-            conn.execute("DELETE FROM gold_candles")
-            conn.execute("DELETE FROM gold_runs")
-        existing_5m = []
-
-    if not existing_5m:
-        # Try fetching real 5-day market data from Yahoo Finance (GC=F for Gold, SI=F for Silver)
-        df_gold_5m = fetch_live_yahoo_bars("GC=F", interval="5m", range_period="5d")
-        df_silver_5m = fetch_live_yahoo_bars("SI=F", interval="5m", range_period="5d")
-
-        # Fallback to current real baseline if offline
-        if df_gold_5m is None or len(df_gold_5m) == 0:
-            df_gold_5m = generate_synthetic_candles(base_price=3670.0, days=45, interval_minutes=5, seed=77)
-        if df_silver_5m is None or len(df_silver_5m) == 0:
-            df_silver_5m = generate_synthetic_candles(base_price=44.0, days=45, interval_minutes=5, seed=88)
-
-        # Resample to 15m, 1h, 4h
-        df_gold_15m = resample_candles(df_gold_5m, "15min")
-        df_gold_1h = resample_candles(df_gold_5m, "1h")
-        df_gold_4h = resample_candles(df_gold_5m, "4h")
-
-        save_candles(GOLD_SYMBOL, "5min", df_gold_5m.to_dict(orient="records"))
-        save_candles(GOLD_SYMBOL, "15min", df_gold_15m.to_dict(orient="records"))
-        save_candles(GOLD_SYMBOL, "1h", df_gold_1h.to_dict(orient="records"))
-        save_candles(GOLD_SYMBOL, "4h", df_gold_4h.to_dict(orient="records"))
-
-        save_candles(BENCHMARK_SYMBOL, "5min", df_silver_5m.to_dict(orient="records"))
-        log_run(GOLD_SYMBOL, "ALL_TIMEFRAMES", len(df_gold_5m), "OK", f"Initialized live CME market candles ({len(df_gold_5m)} bars, close=${df_gold_5m.iloc[-1]['close']})")
+    gold = fetch_spot_bars(GOLD_SYMBOL, range_period="5d")
+    if not gold:
+        log_run(GOLD_SYMBOL, "ALL_TIMEFRAMES", 0, "ERROR", "No spot gold data available; dashboard stays empty until the feed responds")
+        return
+    _save_gold_timeframes(gold["df"])
+    silver = fetch_spot_bars(BENCHMARK_SYMBOL, range_period="5d")
+    if silver:
+        save_candles(BENCHMARK_SYMBOL, "5min", silver["df"].to_dict(orient="records"))
+    basis_note = f", basis {gold['basis']['basis']}" if gold.get("basis") else ""
+    log_run(GOLD_SYMBOL, "ALL_TIMEFRAMES", len(gold["df"]), "OK",
+            f"Initialized spot candles from {gold['source']}{basis_note} ({len(gold['df'])} bars, close=${gold['df'].iloc[-1]['close']})")
 
 @app.get("/health")
 def health():
@@ -91,6 +75,10 @@ def get_market_state():
     c_1h = read_candles(GOLD_SYMBOL, "1h", limit=80)
     c_4h = read_candles(GOLD_SYMBOL, "4h", limit=60)
     c_silver = read_candles(BENCHMARK_SYMBOL, "5min", limit=60)
+    if not c_5m or not c_15m:
+        return jsonify({"symbol": GOLD_SYMBOL, "benchmark": BENCHMARK_SYMBOL, "last_candle": None,
+                        "strategy": None, "active_fvgs_5m": [], "active_fvgs_1h": [],
+                        "news": check_economic_news_blackout(), "status": "NO_SPOT_DATA"})
 
     df_5m = pd.DataFrame(c_5m)
     df_15m = pd.DataFrame(c_15m)
@@ -258,45 +246,54 @@ def run_collection_cycle_internal():
     try:
         ensure_initial_market_data()
 
-        # 1. Ingest fresh live market bars (Yahoo Finance GC=F / SI=F or Twelve Data)
-        live_gold_df = fetch_latest_market_bars(GOLD_SYMBOL)
-        if live_gold_df is not None and len(live_gold_df) > 0:
-            save_candles(GOLD_SYMBOL, "5min", live_gold_df.to_dict(orient="records"))
-            # Resample and save HTFs
-            df_15m = resample_candles(live_gold_df, "15min")
-            df_1h = resample_candles(live_gold_df, "1h")
-            df_4h = resample_candles(live_gold_df, "4h")
-            if len(df_15m) > 0: save_candles(GOLD_SYMBOL, "15min", df_15m.to_dict(orient="records"))
-            if len(df_1h) > 0: save_candles(GOLD_SYMBOL, "1h", df_1h.to_dict(orient="records"))
-            if len(df_4h) > 0: save_candles(GOLD_SYMBOL, "4h", df_4h.to_dict(orient="records"))
+        if get_engine_state("price_basis") != PRICE_BASIS:
+            return {"status": "waiting_for_spot_switch", "signal": None, "events": []}
 
-        live_silver_df = fetch_latest_market_bars(BENCHMARK_SYMBOL)
-        if live_silver_df is not None and len(live_silver_df) > 0:
-            save_candles(BENCHMARK_SYMBOL, "5min", live_silver_df.to_dict(orient="records"))
+        # 1. Ingest fresh spot bars. With a Twelve Data key, fetch only when a new 5M candle can have
+        #    closed, so polling every minute stays inside the free plan (about 576 requests a day).
+        latest = read_candles(GOLD_SYMBOL, "5min", limit=1)
+        due = True
+        if TWELVE_DATA_API_KEY and latest:
+            last_open = datetime.strptime(latest[-1]["datetime"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+            due = datetime.now(timezone.utc) >= last_open + timedelta(minutes=5)
+        # After downtime, fetch far enough back to replay every missed candle
+        last_done = get_engine_state("last_processed_candle")
+        gap_hours = 0.0
+        if last_done:
+            gap_hours = (datetime.now(timezone.utc) - datetime.strptime(last_done[:19], "%Y-%m-%dT%H:%M:%S")
+                         .replace(tzinfo=timezone.utc)).total_seconds() / 3600.0
+        fetch_range = "1d" if gap_hours < 20 else ("5d" if gap_hours < 110 else "1mo")
+        source = "SKIPPED_NOT_DUE"
+        if due:
+            gold = fetch_spot_bars(GOLD_SYMBOL, range_period=fetch_range)
+            if gold:
+                _save_gold_timeframes(gold["df"])
+                source = gold["source"]
+            else:
+                source = "UNAVAILABLE"
+            silver = fetch_spot_bars(BENCHMARK_SYMBOL, range_period=fetch_range)
+            if silver:
+                save_candles(BENCHMARK_SYMBOL, "5min", silver["df"].to_dict(orient="records"))
 
-        # 2. Read latest multi-timeframe candles
-        c_5m = read_candles(GOLD_SYMBOL, "5min", limit=120)
-        c_15m = read_candles(GOLD_SYMBOL, "15min", limit=100)
-        c_1h = read_candles(GOLD_SYMBOL, "1h", limit=80)
-        c_4h = read_candles(GOLD_SYMBOL, "4h", limit=60)
-        c_silver = read_candles(BENCHMARK_SYMBOL, "5min", limit=60)
+        # 2. Read enough candles to replay the whole gap plus each timeframe's lookback
+        gap_bars = int(gap_hours * 12) + 1
+        c_5m = read_candles(GOLD_SYMBOL, "5min", limit=min(12000, gap_bars + 120))
+        c_15m = read_candles(GOLD_SYMBOL, "15min", limit=min(4000, gap_bars // 3 + 100))
+        c_1h = read_candles(GOLD_SYMBOL, "1h", limit=min(1000, gap_bars // 12 + 80))
+        c_4h = read_candles(GOLD_SYMBOL, "4h", limit=min(300, gap_bars // 48 + 60))
+        c_silver = read_candles(BENCHMARK_SYMBOL, "5min", limit=min(12000, gap_bars + 60))
 
-        df_5m = pd.DataFrame(c_5m)
-        df_15m = pd.DataFrame(c_15m)
-        df_1h = pd.DataFrame(c_1h)
-        df_4h = pd.DataFrame(c_4h)
-        df_silver = pd.DataFrame(c_silver) if c_silver else None
+        # 3. Strategy + paper engine on each newly CLOSED 5M candle (never the forming one, never twice)
+        cycle = process_closed_candles(c_5m, c_15m, c_1h, c_4h, c_silver)
+        signal = cycle["state"].get("signal") if cycle["processed"] else "NO_NEW_CLOSED_CANDLE"
 
-        # 3. Strategy evaluation
-        state = evaluate_strategy(df_4h, df_1h, df_15m, df_5m, df_silver)
-
-        # 4. Process latest candle in paper trading engine
-        events = {}
-        if c_5m:
-            events = process_market_candle(c_5m[-1], state)
-
-        log_run(GOLD_SYMBOL, "5min", len(c_5m), "OK", f"Live cycle evaluated. Signal: {state.get('signal')}")
-        return {"status": "cycle_completed", "signal": state.get("signal"), "events": events}
+        if cycle.get("gap_unfilled"):
+            g = cycle["gap_unfilled"]
+            log_run(GOLD_SYMBOL, "5min", 0, "WARN",
+                    f"Data gap {g['from']} -> {g['to']}: candles unavailable, stops/targets in that window not checked")
+        log_run(GOLD_SYMBOL, "5min", len(c_5m), "OK",
+                f"Live cycle ({source}): {cycle['processed']} closed candle(s) processed. Signal: {signal}")
+        return {"status": "cycle_completed", "signal": signal, "events": cycle["events"]}
     except Exception as e:
         log_run(GOLD_SYMBOL, "5min", 0, "ERROR", f"Cycle failed: {str(e)[:300]}")
         return {"status": "error", "message": str(e)}
@@ -315,16 +312,19 @@ def _background_collector_loop():
 
 def ensure_background_collector_running():
     global _collector_thread
+    if not RUN_COLLECTOR_IN_WEB:
+        return  # the collector runs as its own service
     if _collector_thread is None or not _collector_thread.is_alive():
         _collector_thread = threading.Thread(target=_background_collector_loop, daemon=True)
         _collector_thread.start()
 
-# Initialize data and execute initial collection cycle on boot
-try:
-    ensure_initial_market_data()
-    run_collection_cycle_internal()
-except Exception:
-    pass
+# Initialize data and execute initial collection cycle on boot (only when this process is the collector)
+if RUN_COLLECTOR_IN_WEB:
+    try:
+        ensure_initial_market_data()
+        run_collection_cycle_internal()
+    except Exception:
+        pass
 
 ensure_background_collector_running()
 

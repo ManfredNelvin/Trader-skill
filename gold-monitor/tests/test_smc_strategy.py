@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 import pandas as pd
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import app.config as app_config
 import app.database.db as app_db
 from app.smc.structure import find_swings, analyze_order_flow
@@ -219,61 +219,130 @@ class TestGoldSMC(unittest.TestCase):
         self.assertIn("MetaTrader 5", ticket["mt5_snippet"])
         self.assertEqual(ticket["webhook_payload"]["symbol"], "XAUUSD")
 
-    def test_pending_order_queue_and_two_tier_fill(self):
-        """Tests that incoming signal creates pending order and fills on subsequent FVG boundary touch."""
-        # Clean test tables
+    def test_pending_order_queue_fills_at_ce_on_next_candle(self):
+        """A signal queues a limit at the 50% CE; touching only the FVG edge does not fill it."""
         with connect() as conn:
             conn.execute("DELETE FROM gold_pending_orders")
             conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
 
         signal_result = {
             "signal": "BULLISH_ENTRY",
             "session": "LONDON_OPEN_KILLZONE",
             "trade_plan": {
-                "side": "BUY",
-                "entry_price": 2680.0,  # 50% CE
-                "fvg_top": 2682.0,      # FVG boundary
-                "fvg_bottom": 2678.0,
-                "stop_loss": 2672.0,
-                "take_profit": 2696.0,
-                "rr_ratio": 2.0
+                "side": "BUY", "entry_price": 2680.0, "fvg_top": 2682.0, "fvg_bottom": 2678.0,
+                "stop_loss": 2672.0, "take_profit": 2696.0, "rr_ratio": 2.0
             }
         }
+        spread = app_config.EXECUTION_SPREAD_USD
 
-        # Candle 1: Signal bar at 08:00 UTC (does not touch entry or boundary yet)
-        candle1 = {
-            "datetime": "2026-11-02T08:00:00Z",
-            "open": 2683.0, "high": 2685.0, "low": 2682.5, "close": 2684.0
-        }
+        # Signal candle wicks right through the CE: still no fill, the order did not exist yet
+        candle1 = {"datetime": "2026-11-02T08:20:00Z", "open": 2683.0, "high": 2685.0, "low": 2675.0, "close": 2684.0}
         res1 = process_market_candle(candle1, signal_result)
         self.assertEqual(len(res1["pending"]), 1)
         self.assertEqual(len(res1["opened"]), 0)
 
-        pending = get_pending_orders(status="PENDING")
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0]["side"], "BUY")
-
-        # Candle 2: Pullback bar wicks down to 2681.5 (touches FVG boundary 2682.0)
-        candle2 = {
-            "datetime": "2026-11-02T08:05:00Z",
-            "open": 2684.0, "high": 2684.5, "low": 2681.5, "close": 2683.0
-        }
+        # Next candle only reaches the FVG edge: no fill (one order, one price)
+        candle2 = {"datetime": "2026-11-02T08:25:00Z", "open": 2684.0, "high": 2684.5, "low": 2681.5, "close": 2683.0}
         res2 = process_market_candle(candle2, signal_result={})
-        self.assertEqual(len(res2["opened"]), 1)
-        self.assertEqual(res2["opened"][0]["source"], "LIMIT_ORDER_FILL")
+        self.assertEqual(len(res2["opened"]), 0)
 
-        # Pending order should now be marked FILLED
-        pending_after = get_pending_orders(status="PENDING")
-        self.assertEqual(len(pending_after), 0)
+        # BID reaches the CE but ASK (BID + spread) does not: still no buy fill
+        candle3 = {"datetime": "2026-11-02T08:30:00Z", "open": 2683.0, "high": 2683.5,
+                   "low": 2680.0 - spread / 2, "close": 2682.0}
+        res3 = process_market_candle(candle3, signal_result={})
+        self.assertEqual(len(res3["opened"]), 0)
 
-        open_trades = [t for t in get_paper_trades() if t["status"] == "OPEN"]
-        self.assertEqual(len(open_trades), 1)
+        # ASK reaches the CE: filled at exactly the CE
+        candle4 = {"datetime": "2026-11-02T08:35:00Z", "open": 2682.0, "high": 2682.5,
+                   "low": 2680.0 - spread - 0.5, "close": 2681.0}
+        res4 = process_market_candle(candle4, signal_result={})
+        self.assertEqual(len(res4["opened"]), 1)
+        self.assertEqual(res4["opened"][0]["source"], "LIMIT_ORDER_FILL")
+        self.assertAlmostEqual(res4["opened"][0]["price"], 2680.0, places=2)
+        self.assertEqual(len(get_pending_orders(status="PENDING")), 0)
+
+    def test_stop_on_fill_candle_is_a_loss_not_a_cancel(self):
+        """Price falling through the CE and on to the stop in one candle fills, then stops out."""
+        with connect() as conn:
+            conn.execute("DELETE FROM gold_pending_orders")
+            conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
+        signal_result = {
+            "signal": "BULLISH_ENTRY", "session": "LONDON_OPEN_KILLZONE",
+            "trade_plan": {"side": "BUY", "entry_price": 2680.0, "fvg_top": 2682.0,
+                           "stop_loss": 2672.0, "take_profit": 2696.0, "rr_ratio": 2.0}
+        }
+        process_market_candle({"datetime": "2026-11-02T08:20:00Z", "open": 2684, "high": 2685, "low": 2683, "close": 2684}, signal_result)
+        res = process_market_candle({"datetime": "2026-11-02T08:25:00Z", "open": 2684, "high": 2700, "low": 2670, "close": 2671}, {})
+        self.assertEqual(len(res["opened"]), 1)
+        self.assertEqual(len(res["closed"]), 1)
+        self.assertEqual(res["closed"][0]["reason"], "STOP_LOSS (same candle as fill)")
+        self.assertLess(res["closed"][0]["r"], -1.0)  # slippage and commission make it slightly worse than -1R
+
+    def test_same_candle_is_processed_once(self):
+        """Polling the same candle again must not tick the order clock or re-check fills."""
+        with connect() as conn:
+            conn.execute("DELETE FROM gold_pending_orders")
+            conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
+        signal_result = {
+            "signal": "BULLISH_ENTRY", "session": "LONDON_OPEN_KILLZONE",
+            "trade_plan": {"side": "BUY", "entry_price": 2680.0, "stop_loss": 2672.0,
+                           "take_profit": 2696.0, "rr_ratio": 2.0}
+        }
+        candle = {"datetime": "2026-11-02T08:20:00Z", "open": 2684, "high": 2685, "low": 2683, "close": 2684}
+        process_market_candle(candle, signal_result)
+        for _ in range(5):
+            res = process_market_candle(candle, signal_result)
+            self.assertIn("CANDLE_ALREADY_PROCESSED", res["blocked_reason"])
+        self.assertEqual(get_pending_orders(status="PENDING")[0]["bars_remaining"], app_config.PENDING_ORDER_TTL_BARS)
+
+    def test_pending_order_expires_after_ttl_candles(self):
+        with connect() as conn:
+            conn.execute("DELETE FROM gold_pending_orders")
+            conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
+        signal_result = {
+            "signal": "BULLISH_ENTRY", "session": "LONDON_OPEN_KILLZONE",
+            "trade_plan": {"side": "BUY", "entry_price": 2680.0, "stop_loss": 2672.0,
+                           "take_profit": 2696.0, "rr_ratio": 2.0}
+        }
+        base = datetime(2026, 11, 2, 8, 20, tzinfo=timezone.utc)
+        def candle(k):
+            t = (base + timedelta(minutes=5 * k)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return {"datetime": t, "open": 2684, "high": 2685, "low": 2683, "close": 2684}
+        process_market_candle(candle(0), signal_result)
+        for k in range(1, app_config.PENDING_ORDER_TTL_BARS + 1):
+            process_market_candle(candle(k), {})
+        self.assertEqual(len(get_pending_orders(status="PENDING")), 1)  # still live after 16 candles
+        process_market_candle(candle(app_config.PENDING_ORDER_TTL_BARS + 1), {})
+        self.assertEqual(len(get_pending_orders(status="PENDING")), 0)
+
+    def test_closed_candle_feed_skips_forming_candle(self):
+        """The collector only hands the engine candles that have closed, each one once."""
+        from app.paper_trading.engine import process_closed_candles
+        with connect() as conn:
+            conn.execute("DELETE FROM gold_pending_orders")
+            conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
+        c5 = [{"datetime": f"2026-11-02T08:{m:02d}:00Z", "open": 2680, "high": 2681, "low": 2679, "close": 2680, "volume": 1}
+              for m in range(0, 30, 5)]
+        now = datetime(2026, 11, 2, 8, 27, tzinfo=timezone.utc)  # the 08:25 candle is still forming
+        first = process_closed_candles(c5, [], [], [], None, now=now)
+        self.assertEqual(first["processed"], 1)
+        self.assertEqual(first["events"][0]["candle"], "2026-11-02T08:20:00Z")
+        again = process_closed_candles(c5, [], [], [], None, now=now)
+        self.assertEqual(again["processed"], 0)
+        later = process_closed_candles(c5, [], [], [], None, now=datetime(2026, 11, 2, 8, 31, tzinfo=timezone.utc))
+        self.assertEqual([e["candle"] for e in later["events"]], ["2026-11-02T08:25:00Z"])
 
     def test_live_dynamic_trailing_ratchet(self):
         """Tests that open trade ratchets SL to lock profit when price reaches +1.4R and +2.0R."""
         with connect() as conn:
             conn.execute("DELETE FROM gold_pending_orders")
             conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
             conn.execute("""
                 INSERT INTO gold_paper_trades (
                     symbol, side, status, entry_time, entry_price, units,
@@ -310,6 +379,7 @@ class TestGoldSMC(unittest.TestCase):
         with connect() as conn:
             conn.execute("DELETE FROM gold_pending_orders")
             conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
             # Insert 2 losing trades today
             today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             conn.execute("""
@@ -352,15 +422,12 @@ class TestGoldSMC(unittest.TestCase):
         self.assertEqual(len(res["opened"]), 0)
 
     def test_setup_deduplication(self):
-        """Tests that identical signals on the same candle or entry price are not duplicated."""
+        """A later candle repeating an already-queued setup (same CE) is not queued twice."""
         with connect() as conn:
             conn.execute("DELETE FROM gold_pending_orders")
             conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
 
-        candle = {
-            "datetime": "2026-11-02T10:00:00Z",
-            "open": 2680.0, "high": 2682.0, "low": 2679.0, "close": 2681.0
-        }
         signal_result = {
             "signal": "BULLISH_ENTRY",
             "session": "LONDON_OPEN_KILLZONE",
@@ -369,11 +436,13 @@ class TestGoldSMC(unittest.TestCase):
                 "stop_loss": 2675.0, "take_profit": 2690.0, "rr_ratio": 2.0
             }
         }
-        res1 = process_market_candle(candle, signal_result)
-        self.assertEqual(len(res1["opened"]), 1)
+        res1 = process_market_candle({"datetime": "2026-11-02T10:00:00Z", "open": 2683.0, "high": 2684.0,
+                                      "low": 2682.0, "close": 2683.0}, signal_result)
+        self.assertEqual(len(res1["pending"]), 1)
+        self.assertEqual(len(res1["opened"]), 0)
 
-        # Call again with the exact same candle/signal (simulating consecutive polling cycles)
-        res2 = process_market_candle(candle, signal_result)
+        res2 = process_market_candle({"datetime": "2026-11-02T10:05:00Z", "open": 2683.0, "high": 2684.0,
+                                      "low": 2682.0, "close": 2683.0}, signal_result)
         self.assertIn("DUPLICATE_SETUP_ALREADY_ACTIVE", res2.get("blocked_reason", ""))
         self.assertEqual(len(res2["pending"]), 0)
         self.assertEqual(len(res2["opened"]), 0)
@@ -396,6 +465,7 @@ class TestGoldSMC(unittest.TestCase):
         with connect() as conn:
             conn.execute("DELETE FROM gold_pending_orders")
             conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
             conn.execute("""
                 INSERT INTO gold_paper_trades (
                     symbol, side, status, entry_time, entry_price, units,
@@ -425,36 +495,52 @@ class TestGoldSMC(unittest.TestCase):
         self.assertEqual(res_exit["closed"][0]["reason"], "TRAILING_STOP_LOCK")
         self.assertGreaterEqual(res_exit["closed"][0]["pnl"], 0.0)
 
-    def test_boundary_fill_recalculates_units_to_cap_risk(self):
-        """Tests that early fill at fvg_boundary shrinks units so hitting SL stays near -1.00R."""
+    def test_catch_up_replays_every_missed_candle(self):
+        """After hours offline, every missed candle is processed, so a stop hit during the outage is recorded."""
+        from app.paper_trading.engine import process_closed_candles
         with connect() as conn:
             conn.execute("DELETE FROM gold_pending_orders")
             conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
+            conn.execute("""
+                INSERT INTO gold_paper_trades (symbol, side, status, entry_time, entry_price, units, stop_loss,
+                    take_profit, risk_usd, setup_details, initial_stop_loss, highest_r_reached, created_at)
+                VALUES ('XAU/USD', 'BUY', 'OPEN', '2026-11-03T08:00:00Z', 2680.0, 10.0, 2670.0, 2700.0, 100.0, '{}', 2670.0, 0.0, datetime('now'))
+            """)
+            conn.execute("INSERT INTO gold_engine_state (key, value) VALUES ('last_processed_candle', '2026-11-03T08:00:00Z')")
+        base = datetime(2026, 11, 3, 8, 5, tzinfo=timezone.utc)
+        c5 = []
+        for k in range(72):  # six hours offline
+            low = 2665.0 if k == 3 else 2679.0  # the stop is hit early in the outage
+            c5.append({"datetime": (base + timedelta(minutes=5 * k)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "open": 2680, "high": 2681, "low": low, "close": 2680, "volume": 1})
+        res = process_closed_candles(c5, [], [], [], None, now=base + timedelta(hours=6, minutes=1))
+        self.assertEqual(res["processed"], 72)
+        self.assertIsNone(res["gap_unfilled"])
+        closed = [t for t in get_paper_trades() if t["status"] == "CLOSED"]
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(closed[0]["exit_time"], "2026-11-03T08:20:00Z")
 
-        candle = {
-            "datetime": "2026-12-01T08:30:00Z",
-            "open": 3674.0, "high": 3675.0, "low": 3668.9, "close": 3669.8
-        }
-        signal_result = {
-            "signal": "BULLISH_ENTRY",
-            "session": "LONDON_OPEN_KILLZONE",
-            "trade_plan": {
-                "side": "BUY", "entry_price": 3667.35, "fvg_top": 3670.70,
-                "fvg_bottom": 3664.00, "stop_loss": 3650.00, "take_profit": 3702.05, "rr_ratio": 2.0
-            }
-        }
-        res1 = process_market_candle(candle, signal_result)
-        self.assertEqual(len(res1["opened"]), 1)
-        self.assertAlmostEqual(res1["opened"][0]["price"], 3670.70, places=2)
+    def test_catch_up_reports_unavailable_gap(self):
+        from app.paper_trading.engine import process_closed_candles
+        with connect() as conn:
+            conn.execute("DELETE FROM gold_paper_trades")
+            conn.execute("DELETE FROM gold_engine_state")
+            conn.execute("INSERT INTO gold_engine_state (key, value) VALUES ('last_processed_candle', '2026-11-03T08:00:00Z')")
+        c5 = [{"datetime": "2026-11-03T12:00:00Z", "open": 2680, "high": 2681, "low": 2679, "close": 2680, "volume": 1}]
+        res = process_closed_candles(c5, [], [], [], None, now=datetime(2026, 11, 3, 12, 6, tzinfo=timezone.utc))
+        self.assertEqual(res["gap_unfilled"], {"from": "2026-11-03T08:00:00Z", "to": "2026-11-03T12:00:00Z"})
 
-        # Hit stop loss
-        sl_candle = {
-            "datetime": "2026-12-01T15:15:00Z",
-            "open": 3655.0, "high": 3656.0, "low": 3649.0, "close": 3649.5
-        }
-        res2 = process_market_candle(sl_candle, signal_result={})
-        self.assertEqual(len(res2["closed"]), 1)
-        self.assertAlmostEqual(res2["closed"][0]["r"], -1.0, places=2)
+    def test_position_size_rounds_down_to_min_lot(self):
+        """Size never exceeds the risk budget; a stop too wide for one lot step means no trade."""
+        from app.paper_trading.engine import _calculate_position_size
+        units, risk = _calculate_position_size(10000.0, 3670.0, 3650.0)  # $100 / $20 = 5 oz
+        self.assertEqual(units, 5.0)
+        self.assertAlmostEqual(risk, 100.0, places=2)
+        units, risk = _calculate_position_size(10000.0, 3670.0, 3655.5)  # $100 / $14.5 = 6.9 -> 6 oz
+        self.assertEqual(units, 6.0)
+        self.assertLessEqual(risk, 100.0)
+        self.assertEqual(_calculate_position_size(500.0, 3670.0, 3655.0), (0.0, 0.0))  # $5 / $15 < 1 oz
 
     def test_displacement_requires_real_fvg(self):
         """Tests that 3 green candles without a real imbalance gap (c3.low <= c1.high) do not pass."""

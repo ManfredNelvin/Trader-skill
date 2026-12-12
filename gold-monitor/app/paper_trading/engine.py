@@ -1,20 +1,23 @@
 """Automated Paper Trading Engine for Gold SMC Strategy.
 Includes:
-- Active Pending Limit Order Queue with 16-bar TTL (Two-Tier FVG Retracement Fill)
+- Pending limit order queue at the 50% CE with a 16-candle TTL (fills from the next closed candle)
 - Dynamic Step-Ladder Trailing Stop Ratchet (+0.75R at +1.4R, +1.25R at +2.0R, etc.)
 - Desk Daily Loss Circuit Breaker (halts on 2 consecutive losses or -2% daily DD)
 - NY AM Cash Open Volatility Filter (13:20-14:10 UTC)
 - Institutional Forex Lot Sizing & MT5/Webhook Order Ticket Generator
 """
+import bisect
 import json
 import logging
-from datetime import datetime, timezone
+import math
+from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional
 from app.config import (
     INITIAL_CAPITAL, RISK_PER_TRADE_PCT, MAX_OPEN_POSITIONS,
     MAX_LEVERAGE, GOLD_SPREAD_USD, GOLD_SYMBOL,
     MAX_DAILY_LOSS_PCT, MAX_DAILY_LOSSES, PENDING_ORDER_TTL_BARS,
-    FOREX_OUNCES_PER_LOT
+    FOREX_OUNCES_PER_LOT, MIN_LOT, COMMISSION_PER_LOT_RT, STOP_SLIPPAGE_USD,
+    EXECUTION_SPREAD_USD
 )
 from app.database.db import (
     connect, init_db, get_account, update_account_balance,
@@ -108,15 +111,22 @@ def calculate_forex_order_ticket(
     }
 
 def _calculate_position_size(equity: float, fill_price: float, sl: float) -> tuple[float, float]:
-    """Computes risk-capped oz units and actual dollar risk from the actual fill price."""
+    """Ounces to trade at the actual fill and the dollar risk that implies.
+
+    Rounds DOWN to the broker's lot step (MIN_LOT x 100 oz = 1 oz), so a trade never
+    risks more than RISK_PER_TRADE_PCT. Returns (0, 0) when even one lot step is too big.
+    """
     risk_dist = abs(fill_price - sl)
     if risk_dist <= 0.20 or fill_price <= 0:
         return 0.0, 0.0
-    max_risk_usd = equity * RISK_PER_TRADE_PCT
-    units = min(max_risk_usd / risk_dist, (equity * MAX_LEVERAGE) / fill_price)
-    units = max(0.1, round(units, 2))
-    actual_risk_usd = round(units * risk_dist, 2)
-    return units, actual_risk_usd
+    step_oz = FOREX_OUNCES_PER_LOT * MIN_LOT
+    by_risk = (equity * RISK_PER_TRADE_PCT) / risk_dist
+    by_leverage = (equity * MAX_LEVERAGE) / fill_price
+    units = math.floor(min(by_risk, by_leverage) / step_oz + 1e-9) * step_oz
+    units = round(units, 4)
+    if units <= 0:
+        return 0.0, 0.0
+    return units, round(units * risk_dist, 2)
 
 
 def _compute_trailing_sl(
@@ -150,14 +160,60 @@ def _compute_trailing_sl(
     return target_sl if target_sl < current_sl else current_sl
 
 
+def _get_last_processed_candle() -> Optional[str]:
+    with connect() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS gold_engine_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        row = conn.execute("SELECT value FROM gold_engine_state WHERE key='last_processed_candle'").fetchone()
+    return row[0] if row else None
+
+
+def _set_last_processed_candle(candle_time: str) -> None:
+    with connect() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS gold_engine_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("""
+            INSERT INTO gold_engine_state (key, value) VALUES ('last_processed_candle', ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """, (candle_time,))
+
+
+def _commission(units: float) -> float:
+    return (units / FOREX_OUNCES_PER_LOT) * COMMISSION_PER_LOT_RT
+
+
+def _close_trade(t: Dict[str, Any], c_time: str, exit_price: float, exit_reason: str,
+                 closed_events: List[Dict[str, Any]]) -> None:
+    is_buy = t["side"] in ("BUY", "LONG")
+    units = float(t["units"])
+    entry_price = float(t["entry_price"])
+    commission = _commission(units)
+    pnl = ((exit_price - entry_price) if is_buy else (entry_price - exit_price)) * units - commission
+    risk = float(t["risk_usd"] or 0.0)
+    r_mult = pnl / risk if risk > 0 else 0.0
+    with connect() as conn:
+        conn.execute("""
+            UPDATE gold_paper_trades
+            SET status='CLOSED', exit_time=?, exit_price=?, exit_reason=?, pnl_usd=?, r_multiple=?
+            WHERE id=? AND status='OPEN'
+        """, (c_time, round(exit_price, 3), exit_reason, pnl, r_mult, t["id"]))
+    update_account_balance(pnl)
+    closed_events.append({"id": t["id"], "reason": exit_reason, "pnl": round(pnl, 2), "r": round(r_mult, 2),
+                          "commission": round(commission, 2)})
+
+
+def _stop_exit_price(is_buy: bool, sl: float, bid_open: float, ask_open: float) -> float:
+    """Stops fill at the stop or, when the candle gaps through it, at the open; plus slippage."""
+    if is_buy:
+        return min(bid_open, sl) - STOP_SLIPPAGE_USD
+    return max(ask_open, sl) + STOP_SLIPPAGE_USD
+
+
 def _open_trade_from_pending(
     p: Dict[str, Any],
     c_time: str,
     fill_price: float,
-    bars_left: int,
     opened_events: List[Dict[str, Any]],
-) -> None:
-    """Converts a pending FVG limit order into an open paper trade, re-sizing from actual fill price."""
+) -> Optional[Dict[str, Any]]:
+    """Turns a pending limit order into an open paper trade, sized from the actual fill price."""
     p_id = p["id"]
     p_side = p["side"]
     sl = float(p["stop_loss"])
@@ -165,10 +221,11 @@ def _open_trade_from_pending(
     acct = get_account()
     units, risk_usd = _calculate_position_size(float(acct["cash_balance"]), fill_price, sl)
     if units <= 0:
-        update_pending_order(p_id, status="CANCELLED_INVALIDATED", bars_remaining=bars_left)
-        return
+        update_pending_order(p_id, status="CANCELLED_MIN_LOT", bars_remaining=p["bars_remaining"])
+        return None
 
-    update_pending_order(p_id, status="FILLED", fill_time=c_time, fill_price=fill_price, bars_remaining=bars_left)
+    update_pending_order(p_id, status="FILLED", fill_time=c_time, fill_price=fill_price,
+                         bars_remaining=p["bars_remaining"])
     setup_json = json.dumps(p.get("setup_details") or {}, default=str)
     with connect() as conn:
         cur = conn.execute("""
@@ -187,31 +244,50 @@ def _open_trade_from_pending(
         "id": new_trade_id, "side": p_side, "price": fill_price,
         "units": units, "source": "LIMIT_ORDER_FILL"
     })
+    return {"id": new_trade_id, "side": p_side, "entry_price": fill_price, "units": units,
+            "stop_loss": sl, "risk_usd": risk_usd}
 
 
 def process_market_candle(candle: Dict[str, Any], signal_result: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Called whenever a new closed 5M candle arrives.
-    1. Manages open trades with dynamic progressive trailing stop and evaluates SL/TP.
-    2. Checks pending limit orders queue for fills or TTL expirations.
-    3. If a new valid signal fired, checks desk circuit breakers & queues a new pending limit order.
+    Call once for each CLOSED 5M candle, in time order. Mirrors what a broker would do:
+    1. Open trades: stop and target are checked with the stop in force when the candle opened.
+       If the candle reaches both, the stop wins. Trailing-stop moves apply from the next candle.
+    2. Pending limit orders (placed on an earlier candle) fill at their single price: buy limits
+       on the ASK, sell limits on the BID. A stop reached on the fill candle closes the trade at a loss.
+    3. A new signal only queues a limit order. It can fill from the next candle, never on the
+       candle that produced it.
+    Prices in `candle` are treated as BID; ASK = BID + EXECUTION_SPREAD_USD.
+    A candle at or before the last processed one is ignored, so repeated polling is harmless.
     """
     init_db()
     c_time = candle["datetime"]
-    c_high = float(candle["high"])
-    c_low = float(candle["low"])
+    closed_events: List[Dict[str, Any]] = []
+    opened_events: List[Dict[str, Any]] = []
+    ratchet_events: List[Dict[str, Any]] = []
+    pending_events: List[Dict[str, Any]] = []
 
-    closed_events = []
-    opened_events = []
-    ratchet_events = []
-    pending_events = []
+    def result(blocked_reason: Optional[str] = None) -> Dict[str, Any]:
+        return {
+            "closed": closed_events, "opened": opened_events,
+            "ratchets": ratchet_events, "pending": pending_events,
+            "blocked_reason": blocked_reason
+        }
+
+    last = _get_last_processed_candle()
+    if last is not None and c_time <= last:
+        return result(f"CANDLE_ALREADY_PROCESSED ({c_time})")
+    _set_last_processed_candle(c_time)
+
+    spread = EXECUTION_SPREAD_USD
+    bid_o, bid_h, bid_l = float(candle["open"]), float(candle["high"]), float(candle["low"])
+    ask_o, ask_h, ask_l = bid_o + spread, bid_h + spread, bid_l + spread
 
     # -------------------------------------------------------------
-    # 1. Evaluate Open Positions (With Progressive Step-Ladder Trailing Stop)
+    # 1. Open positions (step-ladder trailing stop)
     # -------------------------------------------------------------
     with connect() as conn:
-        open_rows = conn.execute("SELECT * FROM gold_paper_trades WHERE status='OPEN'").fetchall()
-        open_trades = [dict(r) for r in open_rows]
+        open_trades = [dict(r) for r in conn.execute("SELECT * FROM gold_paper_trades WHERE status='OPEN'").fetchall()]
 
     for t in open_trades:
         side = t["side"]
@@ -220,216 +296,231 @@ def process_market_candle(candle: Dict[str, Any], signal_result: Dict[str, Any])
         sl = float(t["stop_loss"])
         tp = float(t["take_profit"])
         units = float(t["units"])
-        trade_id = t["id"]
         initial_sl = float(t.get("initial_stop_loss") or sl)
         highest_r = float(t.get("highest_r_reached") or 0.0)
         risk_dist = abs(entry_price - initial_sl)
         if risk_dist <= 0.01:
             risk_dist = float(t.get("risk_usd") or 100.0) / units if units > 0 else 1.0
 
-        hit_sl = (c_low <= sl) if is_buy else (c_high >= sl)
-        hit_tp = (c_high >= tp) if is_buy else (c_low <= tp)
+        # Longs close on the BID, shorts close on the ASK
+        hit_sl = (bid_l <= sl) if is_buy else (ask_h >= sl)
+        hit_tp = (bid_h >= tp) if is_buy else (ask_l <= tp)
+        trailed = (sl > initial_sl) if is_buy else (sl < initial_sl)
 
-        if hit_sl and hit_tp:
-            exit_price = sl
-            exit_reason = "STOP_LOSS (Pessimistic tie-breaker)"
-        elif hit_sl:
-            exit_price = sl
-            trailed = (sl > initial_sl) if is_buy else (sl < initial_sl)
-            exit_reason = "TRAILING_STOP_LOCK" if trailed else "STOP_LOSS"
-        elif hit_tp:
-            exit_price = tp
-            exit_reason = "TAKE_PROFIT"
-        else:
-            candle_r = ((c_high - entry_price) if is_buy else (entry_price - c_low)) / risk_dist if risk_dist > 0 else 0.0
-            new_highest_r = max(highest_r, candle_r)
-            new_sl = _compute_trailing_sl(side, entry_price, sl, risk_dist, new_highest_r)
-            sl_moved = (new_sl > sl) if is_buy else (new_sl < sl)
-
-            if sl_moved or new_highest_r > highest_r:
-                with connect() as conn:
-                    conn.execute("""
-                        UPDATE gold_paper_trades
-                        SET stop_loss=?, highest_r_reached=?
-                        WHERE id=? AND status='OPEN'
-                    """, (new_sl, new_highest_r, trade_id))
-            if sl_moved:
-                ratchet_events.append({
-                    "id": trade_id, "side": side, "new_sl": round(new_sl, 2), "highest_r": round(new_highest_r, 2)
-                })
+        if hit_sl:
+            reason = "TRAILING_STOP_LOCK" if trailed else "STOP_LOSS"
+            if hit_tp:
+                reason += " (Pessimistic tie-breaker)"
+            _close_trade(t, c_time, _stop_exit_price(is_buy, sl, bid_o, ask_o), reason, closed_events)
+            continue
+        if hit_tp:
+            _close_trade(t, c_time, tp, "TAKE_PROFIT", closed_events)
             continue
 
-        pnl = ((exit_price - entry_price) if is_buy else (entry_price - exit_price)) * units
-        risk = float(t["risk_usd"])
-        r_mult = pnl / risk if risk > 0 else 0.0
-
-        with connect() as conn:
-            conn.execute("""
-                UPDATE gold_paper_trades
-                SET status='CLOSED', exit_time=?, exit_price=?, exit_reason=?, pnl_usd=?, r_multiple=?
-                WHERE id=? AND status='OPEN'
-            """, (c_time, exit_price, exit_reason, pnl, r_mult, trade_id))
-        update_account_balance(pnl)
-        closed_events.append({"id": trade_id, "reason": exit_reason, "pnl": round(pnl, 2), "r": round(r_mult, 2)})
+        candle_r = ((bid_h - entry_price) if is_buy else (entry_price - ask_l)) / risk_dist if risk_dist > 0 else 0.0
+        new_highest_r = max(highest_r, candle_r)
+        new_sl = _compute_trailing_sl(side, entry_price, sl, risk_dist, new_highest_r)
+        sl_moved = (new_sl > sl) if is_buy else (new_sl < sl)
+        if sl_moved or new_highest_r > highest_r:
+            with connect() as conn:
+                conn.execute("""
+                    UPDATE gold_paper_trades
+                    SET stop_loss=?, highest_r_reached=?
+                    WHERE id=? AND status='OPEN'
+                """, (new_sl, new_highest_r, t["id"]))
+        if sl_moved:
+            ratchet_events.append({
+                "id": t["id"], "side": side, "new_sl": round(new_sl, 2), "highest_r": round(new_highest_r, 2)
+            })
 
     # -------------------------------------------------------------
-    # 2. Evaluate Pending Limit Order Queue (Two-Tier FVG Retracement Fill)
+    # 2. Pending limit orders: one price (the 50% CE), filled like a real resting order
     # -------------------------------------------------------------
-    active_pending = get_pending_orders(status="PENDING")
-    for p in active_pending:
+    for p in get_pending_orders(status="PENDING"):
         p_id = p["id"]
-        p_side = p["side"]
-        is_buy = p_side in ("BUY", "LONG")
+        is_buy = p["side"] in ("BUY", "LONG")
         entry_ce = float(p["entry_ce"])
-        fvg_boundary = float(p["fvg_boundary"])
         sl = float(p["stop_loss"])
-        bars_left = p["bars_remaining"] - 1
 
-        if bars_left <= 0:
+        if p["bars_remaining"] <= 0:
             update_pending_order(p_id, status="EXPIRED", bars_remaining=0)
             continue
 
-        invalidated = (c_low <= sl) if is_buy else (c_high >= sl)
-        if invalidated:
-            update_pending_order(p_id, status="CANCELLED_INVALIDATED", bars_remaining=bars_left)
+        touched = (ask_l <= entry_ce) if is_buy else (bid_h >= entry_ce)
+        if not touched:
+            update_pending_order(p_id, status="PENDING", bars_remaining=p["bars_remaining"] - 1)
             continue
 
-        touched_ce = (c_low <= entry_ce) if is_buy else (c_high >= entry_ce)
-        touched_boundary = (c_low <= fvg_boundary) if is_buy else (c_high >= fvg_boundary)
-        can_fill = touched_ce or touched_boundary
-        fill_price = entry_ce if touched_ce else fvg_boundary
+        with connect() as conn:
+            current_open = conn.execute("SELECT COUNT(*) FROM gold_paper_trades WHERE status='OPEN'").fetchone()[0]
+        if current_open >= MAX_OPEN_POSITIONS:
+            update_pending_order(p_id, status="PENDING", bars_remaining=p["bars_remaining"] - 1)
+            continue
 
-        if can_fill:
-            with connect() as conn:
-                current_open = conn.execute("SELECT COUNT(*) FROM gold_paper_trades WHERE status='OPEN'").fetchone()[0]
-            if current_open < MAX_OPEN_POSITIONS:
-                _open_trade_from_pending(p, c_time, fill_price, bars_left, opened_events)
-            else:
-                update_pending_order(p_id, status="PENDING", bars_remaining=bars_left)
-        else:
-            update_pending_order(p_id, status="PENDING", bars_remaining=bars_left)
+        # A candle that opens beyond the limit fills at the open, which is the better price
+        fill_price = min(ask_o, entry_ce) if is_buy else max(bid_o, entry_ce)
+        trade = _open_trade_from_pending(p, c_time, round(fill_price, 3), opened_events)
+        if trade is None:
+            continue
+
+        # The limit sits between price and the stop, so a stop reached on this candle came after the fill.
+        # No target is credited on the fill candle: we cannot know it came after the fill.
+        stopped = (bid_l <= sl) if is_buy else (ask_h >= sl)
+        if stopped:
+            _close_trade(trade, c_time, _stop_exit_price(is_buy, sl, bid_o, ask_o),
+                         "STOP_LOSS (same candle as fill)", closed_events)
 
     # -------------------------------------------------------------
-    # 3. Handle Incoming New Signal
+    # 3. New signal: queue a limit order for the following candles
     # -------------------------------------------------------------
     plan = signal_result.get("trade_plan")
     sig = signal_result.get("signal")
-    blocked_reason = None
+    if not (plan and sig in ("BULLISH_ENTRY", "BEARISH_ENTRY")):
+        return result()
 
-    if plan and sig in ("BULLISH_ENTRY", "BEARISH_ENTRY"):
-        # Check Gate A: Desk Daily Loss Circuit Breaker
-        candle_date = c_time[:10] if c_time else None
-        desk_stats = get_daily_desk_stats(candle_date)
-        if desk_stats["circuit_breaker_active"]:
-            blocked_reason = f"CIRCUIT_BREAKER: {desk_stats['breaker_reason']}"
-            logger.warning(f"Trade blocked: {blocked_reason}")
-            return {
-                "closed": closed_events, "opened": opened_events,
-                "ratchets": ratchet_events, "pending": pending_events,
-                "blocked_reason": blocked_reason
-            }
+    desk_stats = get_daily_desk_stats(c_time[:10] if c_time else None)
+    if desk_stats["circuit_breaker_active"]:
+        blocked_reason = f"CIRCUIT_BREAKER: {desk_stats['breaker_reason']}"
+        logger.warning(f"Trade blocked: {blocked_reason}")
+        return result(blocked_reason)
 
-        # Check Gate B: NY AM Cash Open Volatility Filter (13:20 - 14:10 UTC)
-        try:
-            hour = int(c_time[11:13])
-            minute = int(c_time[14:16])
-            if (hour == 13 and minute >= 20) or (hour == 14 and minute <= 10):
-                blocked_reason = "NY_EQUITY_OPEN_SHAKEOUT (13:20-14:10 UTC volatility spike)"
-                logger.info(f"Trade skipped: {blocked_reason}")
-                return {
-                    "closed": closed_events, "opened": opened_events,
-                    "ratchets": ratchet_events, "pending": pending_events,
-                    "blocked_reason": blocked_reason
-                }
-        except Exception:
-            pass
+    try:
+        hour, minute = int(c_time[11:13]), int(c_time[14:16])
+        if (hour == 13 and minute >= 20) or (hour == 14 and minute <= 10):
+            blocked_reason = "NY_EQUITY_OPEN_SHAKEOUT (13:20-14:10 UTC volatility spike)"
+            logger.info(f"Trade skipped: {blocked_reason}")
+            return result(blocked_reason)
+    except (ValueError, IndexError):
+        pass
 
-        # Check Gate C: Setup Deduplication & Capacity
-        ce_50 = float(plan["entry_price"])
-        sl = float(plan["stop_loss"])
-        tp = float(plan["take_profit"])
-        side = plan["side"]
-        boundary = float(plan.get("fvg_top" if side == "BUY" else "fvg_bottom") or ce_50)
+    ce_50 = float(plan["entry_price"])
+    sl = float(plan["stop_loss"])
+    tp = float(plan["take_profit"])
+    side = plan["side"]
+    boundary = float(plan.get("fvg_top" if side == "BUY" else "fvg_bottom") or ce_50)
 
-        with connect() as conn:
-            # 1. Prevent duplicate executions for the same candle or active setup
-            existing_setup = conn.execute("""
-                SELECT COUNT(*) FROM gold_pending_orders
-                WHERE symbol=? AND side=? AND (created_time=? OR ABS(entry_ce - ?) < 0.05)
-            """, (GOLD_SYMBOL, side, c_time, ce_50)).fetchone()[0]
+    with connect() as conn:
+        existing_setup = conn.execute("""
+            SELECT COUNT(*) FROM gold_pending_orders
+            WHERE symbol=? AND side=? AND (created_time=? OR ABS(entry_ce - ?) < 0.05)
+        """, (GOLD_SYMBOL, side, c_time, ce_50)).fetchone()[0]
+        existing_trade = conn.execute("""
+            SELECT COUNT(*) FROM gold_paper_trades
+            WHERE symbol=? AND side=? AND (entry_time=? OR (status='OPEN' AND ABS(stop_loss - ?) < 0.05))
+        """, (GOLD_SYMBOL, side, c_time, sl)).fetchone()[0]
+        if existing_setup > 0 or existing_trade > 0:
+            blocked_reason = f"DUPLICATE_SETUP_ALREADY_ACTIVE (Candle {c_time} @ ${ce_50:.2f})"
+            logger.info(f"Signal deduplicated: {blocked_reason}")
+            return result(blocked_reason)
+        current_open = conn.execute("SELECT COUNT(*) FROM gold_paper_trades WHERE status='OPEN'").fetchone()[0]
+        existing_pending = conn.execute("SELECT COUNT(*) FROM gold_pending_orders WHERE status='PENDING'").fetchone()[0]
 
-            existing_trade = conn.execute("""
-                SELECT COUNT(*) FROM gold_paper_trades
-                WHERE symbol=? AND side=? AND (entry_time=? OR (status='OPEN' AND ABS(stop_loss - ?) < 0.05))
-            """, (GOLD_SYMBOL, side, c_time, sl)).fetchone()[0]
+    if current_open + existing_pending >= MAX_OPEN_POSITIONS:
+        return result("MAX_OPEN_POSITIONS_REACHED")
 
-            if existing_setup > 0 or existing_trade > 0:
-                blocked_reason = f"DUPLICATE_SETUP_ALREADY_ACTIVE (Candle {c_time} @ ${ce_50:.2f})"
-                logger.info(f"Signal deduplicated: {blocked_reason}")
-                return {
-                    "closed": closed_events, "opened": opened_events,
-                    "ratchets": ratchet_events, "pending": pending_events,
-                    "blocked_reason": blocked_reason
-                }
+    acct = get_account()
+    units, risk_usd = _calculate_position_size(float(acct["cash_balance"]), ce_50, sl)
+    if units <= 0:
+        return result("BELOW_MIN_LOT (stop too wide for 1% risk at the smallest lot)")
 
-            current_open = conn.execute("SELECT COUNT(*) FROM gold_paper_trades WHERE status='OPEN'").fetchone()[0]
-            existing_pending = conn.execute("SELECT COUNT(*) FROM gold_pending_orders WHERE status='PENDING'").fetchone()[0]
+    order_id = create_pending_order(
+        symbol=GOLD_SYMBOL,
+        side=side,
+        created_time=c_time,
+        entry_ce=ce_50,
+        fvg_boundary=boundary,
+        stop_loss=sl,
+        take_profit=tp,
+        units=units,
+        risk_usd=risk_usd,
+        bars_remaining=PENDING_ORDER_TTL_BARS,
+        setup_details=signal_result
+    )
+    pending_events.append({"id": order_id, "side": side, "entry_ce": ce_50, "units": units,
+                           "ttl_bars": PENDING_ORDER_TTL_BARS})
+    return result()
 
-        if (current_open + existing_pending) < MAX_OPEN_POSITIONS:
-            acct = get_account()
-            equity = float(acct["cash_balance"])
-            units, risk_usd = _calculate_position_size(equity, ce_50, sl)
-            if units > 0:
-                # Queue Pending Limit Order
-                order_id = create_pending_order(
-                    symbol=GOLD_SYMBOL,
-                    side=side,
-                    created_time=c_time,
-                    entry_ce=ce_50,
-                    fvg_boundary=boundary,
-                    stop_loss=sl,
-                    take_profit=tp,
-                    units=units,
-                    risk_usd=risk_usd,
-                    bars_remaining=PENDING_ORDER_TTL_BARS,
-                    setup_details=signal_result
-                )
 
-                # Check immediate fill on the current candle (without already violating stop loss)
-                is_buy = side in ("BUY", "LONG")
-                touched_ce = (c_low <= ce_50) if is_buy else (c_high >= ce_50)
-                touched_boundary = (c_low <= boundary) if is_buy else (c_high >= boundary)
-                sl_intact = (c_low > sl) if is_buy else (c_high < sl)
-                immediate_fill = sl_intact and (touched_ce or touched_boundary)
-                fill_price = ce_50 if touched_ce else boundary
+def _parse_utc(ts: str) -> datetime:
+    return datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
 
-                if immediate_fill and current_open < MAX_OPEN_POSITIONS:
-                    fill_units, fill_risk_usd = _calculate_position_size(equity, fill_price, sl)
-                    update_pending_order(order_id, status="FILLED", fill_time=c_time, fill_price=fill_price, bars_remaining=PENDING_ORDER_TTL_BARS)
-                    with connect() as conn:
-                        cur = conn.execute("""
-                            INSERT INTO gold_paper_trades (
-                                symbol, side, status, entry_time, entry_price, units,
-                                stop_loss, take_profit, risk_usd, setup_details,
-                                initial_stop_loss, highest_r_reached, created_at
-                            )
-                            VALUES (?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, 0.0, datetime('now'))
-                        """, (
-                            GOLD_SYMBOL, side, c_time, fill_price, fill_units,
-                            sl, tp, fill_risk_usd, json.dumps(signal_result, default=str), sl
-                        ))
-                        new_trade_id = cur.lastrowid
-                    opened_events.append({"id": new_trade_id, "side": side, "price": fill_price, "units": fill_units, "source": "IMMEDIATE_SIGNAL_FILL"})
-                else:
-                    pending_events.append({"id": order_id, "side": side, "entry_ce": ce_50, "boundary": boundary, "units": units, "ttl_bars": PENDING_ORDER_TTL_BARS})
 
-    return {
-        "closed": closed_events,
-        "opened": opened_events,
-        "ratchets": ratchet_events,
-        "pending": pending_events,
-        "blocked_reason": blocked_reason
-    }
+def _closed_by(candles: List[Dict[str, Any]], span: timedelta, close_time: datetime) -> List[Dict[str, Any]]:
+    """Candles that had finished by `close_time` (the one still forming is excluded)."""
+    return [c for c in candles if _parse_utc(c["datetime"]) + span <= close_time]
+
+
+class _ClosedIndex:
+    """Sorted candles with their close times, for fast 'what had closed by time T' lookups."""
+
+    def __init__(self, candles: List[Dict[str, Any]], span: timedelta):
+        self.candles = sorted(candles, key=lambda c: c["datetime"])
+        self.closes = [_parse_utc(c["datetime"]) + span for c in self.candles]
+
+    def upto(self, close_time: datetime, lookback: int) -> List[Dict[str, Any]]:
+        k = bisect.bisect_right(self.closes, close_time)
+        return self.candles[max(0, k - lookback):k]
+
+
+def process_closed_candles(
+    c_5m: List[Dict[str, Any]],
+    c_15m: List[Dict[str, Any]],
+    c_1h: List[Dict[str, Any]],
+    c_4h: List[Dict[str, Any]],
+    c_silver: Optional[List[Dict[str, Any]]] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Feeds every newly CLOSED 5M candle to the engine once, in order.
+
+    After downtime every missed candle is replayed, so stops and targets hit while the
+    collector was offline are still recorded. For each candle the strategy only sees
+    candles (5M, 15M, 1H, 4H, silver) that had closed by then, exactly like the backtest.
+    On the very first start only the latest closed candle is processed so old history
+    is not replayed as live trades. `gap_unfilled` reports when the stored candles do
+    not reach back to the last processed candle (data the feed could not supply).
+    """
+    import pandas as pd
+    from app.smc.strategy import evaluate_strategy
+
+    now = now or datetime.now(timezone.utc)
+    five = timedelta(minutes=5)
+    idx_5m = _ClosedIndex(c_5m, five)
+    closed_5m = idx_5m.upto(now, len(idx_5m.candles))
+    last = _get_last_processed_candle()
+    new = [c for c in closed_5m if last is None or c["datetime"] > last]
+    if last is None:
+        new = new[-1:]
+
+    gap_unfilled = None
+    if last is not None and new and _parse_utc(closed_5m[0]["datetime"]) > _parse_utc(last) + five:
+        gap_unfilled = {"from": last, "to": closed_5m[0]["datetime"]}
+        logger.warning("Candles between %s and %s were not available: stops/targets in that window were not checked",
+                       last, closed_5m[0]["datetime"])
+
+    idx_15m = _ClosedIndex(c_15m, timedelta(minutes=15))
+    idx_1h = _ClosedIndex(c_1h, timedelta(hours=1))
+    idx_4h = _ClosedIndex(c_4h, timedelta(hours=4))
+    idx_silver = _ClosedIndex(c_silver or [], five)
+
+    state: Dict[str, Any] = {}
+    events: List[Dict[str, Any]] = []
+    for c in new:
+        close_t = _parse_utc(c["datetime"]) + five
+        silver = idx_silver.upto(close_t, 60)
+        state = evaluate_strategy(
+            pd.DataFrame(idx_4h.upto(close_t, 60)),
+            pd.DataFrame(idx_1h.upto(close_t, 80)),
+            pd.DataFrame(idx_15m.upto(close_t, 100)),
+            pd.DataFrame(idx_5m.upto(close_t, 120)),
+            pd.DataFrame(silver) if silver else None,
+            current_time=_parse_utc(c["datetime"]),
+        )
+        ev = process_market_candle(c, state)
+        ev["candle"] = c["datetime"]
+        ev["signal"] = state.get("signal")
+        events.append(ev)
+    return {"processed": len(new), "events": events, "state": state, "gap_unfilled": gap_unfilled}
+
 
 def get_performance_summary() -> Dict[str, Any]:
     """Computes comprehensive paper trading performance stats."""

@@ -94,6 +94,7 @@ def init_db():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_orders_status ON gold_pending_orders(status, symbol)")
+        conn.execute("CREATE TABLE IF NOT EXISTS gold_engine_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
 
         # Safe schema migration for trailing ratchet
         try:
@@ -171,6 +172,20 @@ def read_candles(symbol: str, interval: str, limit: int = 500) -> List[Dict[str,
         """, (symbol, interval, limit)).fetchall()
     return [dict(r) for r in reversed(rows)]
 
+def get_engine_state(key: str) -> Optional[str]:
+    init_db()
+    with connect() as conn:
+        row = conn.execute("SELECT value FROM gold_engine_state WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+def set_engine_state(key: str, value: str) -> None:
+    init_db()
+    with connect() as conn:
+        conn.execute("""
+            INSERT INTO gold_engine_state (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """, (key, value))
+
 def log_run(symbol: str, interval: str, count: int, status: str, message: str = ""):
     with connect() as conn:
         conn.execute("""
@@ -246,7 +261,13 @@ def get_paper_trades(status: Optional[str] = None, side: Optional[str] = None, o
         out.append(d)
     return out
 
-def save_backtest_cache(metrics: Dict[str, Any], trades: List[Dict[str, Any]], version_key: str = "v2_upgraded"):
+def _ensure_equity_curve_column(conn) -> None:
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(gold_backtest_cache_v2)").fetchall()]
+    if "equity_curve_json" not in cols:
+        conn.execute("ALTER TABLE gold_backtest_cache_v2 ADD COLUMN equity_curve_json TEXT")
+
+def save_backtest_cache(metrics: Dict[str, Any], trades: List[Dict[str, Any]], version_key: str = "v2_upgraded",
+                        equity_curve: Optional[List[Dict[str, Any]]] = None):
     init_db()
     with connect() as conn:
         conn.execute("""
@@ -257,14 +278,17 @@ def save_backtest_cache(metrics: Dict[str, Any], trades: List[Dict[str, Any]], v
                 trades_json TEXT NOT NULL
             )
         """)
+        _ensure_equity_curve_column(conn)
         conn.execute("""
-            INSERT INTO gold_backtest_cache_v2 (version_key, generated_at, metrics_json, trades_json)
-            VALUES (?, datetime('now'), ?, ?)
+            INSERT INTO gold_backtest_cache_v2 (version_key, generated_at, metrics_json, trades_json, equity_curve_json)
+            VALUES (?, datetime('now'), ?, ?, ?)
             ON CONFLICT(version_key) DO UPDATE SET
                 generated_at=excluded.generated_at,
                 metrics_json=excluded.metrics_json,
-                trades_json=excluded.trades_json
-        """, (version_key, json.dumps(metrics, default=str), json.dumps(trades, default=str)))
+                trades_json=excluded.trades_json,
+                equity_curve_json=excluded.equity_curve_json
+        """, (version_key, json.dumps(metrics, default=str), json.dumps(trades, default=str),
+              json.dumps(equity_curve or [], default=str)))
 
 def get_backtest_cache(version_key: str = "v2_upgraded") -> Optional[Dict[str, Any]]:
     init_db()
@@ -299,12 +323,14 @@ def get_backtest_cache(version_key: str = "v2_upgraded") -> Optional[Dict[str, A
                     target_key = "v1_baseline" if version_key in ("v1", "v1_baseline") else "v2_upgraded"
                     if target_key in file_cache:
                         item = file_cache[target_key]
-                        save_backtest_cache(item["metrics"], item["trades"], version_key=target_key)
+                        save_backtest_cache(item["metrics"], item["trades"], version_key=target_key,
+                                            equity_curve=item.get("equity_curve"))
                         return {
                             "version_key": target_key,
                             "generated_at": item.get("generated_at", datetime.now(timezone.utc).isoformat()),
                             "metrics": item["metrics"],
-                            "trades": item["trades"]
+                            "trades": item["trades"],
+                            "equity_curve": item.get("equity_curve", [])
                         }
                 except Exception:
                     pass
@@ -316,11 +342,14 @@ def get_backtest_cache(version_key: str = "v2_upgraded") -> Optional[Dict[str, A
                 return get_backtest_cache("v2_upgraded")
             return None
 
+        keys = row.keys()
+        curve_json = row["equity_curve_json"] if "equity_curve_json" in keys else None
         return {
             "version_key": row["version_key"],
             "generated_at": row["generated_at"],
             "metrics": json.loads(row["metrics_json"]),
-            "trades": json.loads(row["trades_json"])
+            "trades": json.loads(row["trades_json"]),
+            "equity_curve": json.loads(curve_json) if curve_json else []
         }
 
 def create_pending_order(
