@@ -1,0 +1,15 @@
+[Unit]
+Description=Gold SMC dashboard (web)
+After=network-online.target gold-collector.service
+Wants=network-online.target
+
+[Service]
+User=__USER__
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=__APP_DIR__/.env
+ExecStart=__APP_DIR__/venv/bin/gunicorn -w 2 --threads 4 --timeout 300 -b __BIND__:8060 app.web.routes:app
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,1 +1,1 @@
-web: python -m app.main web --port $PORT --host 0.0.0.0
+web: gunicorn -w 1 -b 0.0.0.0:$PORT app.web.routes:app

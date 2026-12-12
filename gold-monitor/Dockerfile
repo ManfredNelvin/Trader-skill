@@ -12,6 +12,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-EXPOSE 8060
+EXPOSE 8060 10000
 
-CMD ["python", "-m", "app.main", "web", "--port", "8060", "--host", "0.0.0.0"]
+CMD ["sh", "-c", "gunicorn -w 1 -b 0.0.0.0:${PORT:-8060} app.web.routes:app"]

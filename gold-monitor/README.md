@@ -45,7 +45,19 @@ pip install -r requirements.txt
 ### Configuration (`.env`)
 
 Copy `.env.example` to `.env` (already created with default settings). Set `TWELVE_DATA_API_KEY` if you have one.
-*(Note: If no API key is provided, the application runs seamlessly using its built-in realistic multi-timeframe Gold market engine).*
+
+### Live prices are spot XAUUSD
+
+Brokers quote spot gold, so every live candle, paper trade and MT5 ticket uses spot prices:
+
+1. **With `TWELVE_DATA_API_KEY`:** real `XAU/USD` and `XAG/USD` spot candles. The collector only fetches when a new
+   5M candle can have closed, about 576 requests a day, which fits the free plan.
+2. **Without a key:** Yahoo `GC=F` / `SI=F` futures candles, shifted to spot. The futures-minus-spot gap is measured
+   every 30 minutes against Dukascopy's real spot ticks from the latest completed hours.
+3. **If neither works,** the dashboard stays empty. It never shows raw futures prices or generated candles.
+
+The first start after upgrading clears the old futures-priced candles and cancels pending orders.
+Open paper trades are shifted by the measured gap, so their stops and targets stay the same distance from price.
 
 ### Initialize Database & Seed Market Data
 
@@ -58,6 +70,22 @@ python -m app.main init-db
 ```bash
 python -m app.main run-backtest
 ```
+
+The first run downloads one year of real XAUUSD (BID and ASK) and XAGUSD 1-minute
+candles from Dukascopy's free datafeed into `data/dukascopy/` (about 950 small files;
+the feed throttles, so allow 20-40 minutes). Later runs read the cache.
+
+How the backtest stays honest:
+
+- **Real data only.** If a day cannot be downloaded the run stops. It never generates or interpolates candles.
+- **No lookahead.** Every 5M bar is processed in order, and the strategy only sees 15M/1H/4H bars that had closed.
+- **Real fills.** Orders are placed after the signal bar closes and can only fill from the next bar.
+  Buy limits fill on the ASK and sell limits on the BID, so the historical spread is paid.
+  Stops get `STOP_SLIPPAGE_USD` (or the bar open on a gap), and `COMMISSION_PER_LOT_RT` is charged.
+- **Pessimistic bars.** Stop and target in one bar counts as the stop. No target on the fill bar.
+  Trailing-stop moves apply from the next bar.
+- **Broker lot sizes.** Size rounds down to `MIN_LOT` (0.01 lot = 1 oz); trades too small to size are skipped and counted.
+- **Statistics, not just totals.** Average R comes with a 95% confidence interval, plus first-half vs second-half results.
 
 ### Start the Modern Web Dashboard
 
@@ -94,13 +122,8 @@ Open your browser at **`http://127.0.0.1:8060`**.
 
 ---
 
-## 4. Continuous Daemons (EC2 / Server Deployment)
+## 4. Running 24/7 on a VPS
 
-Service unit files are provided in `systemd/`:
-
-```bash
-sudo cp systemd/gold-collector.service /etc/systemd/system/
-sudo cp systemd/gold-dashboard.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now gold-collector gold-dashboard
-```
+Render's free plan wipes the database on every deploy and sleeps after 15 idle minutes.
+To run on a free VPS with persistent data, daily backups and auto-deploy on push, follow
+[deploy/README.md](deploy/README.md).

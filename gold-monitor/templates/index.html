@@ -58,6 +58,14 @@
         <h1 id="view-title">Market Overview</h1>
       </div>
       <div class="topbar-right">
+        <div class="session-pill" id="desk-pill" style="border-color: rgba(54, 211, 153, 0.4); color: var(--green);" title="Desk Daily Circuit Breaker Status">
+          <span class="desk-dot" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--green); margin-right:6px;"></span>
+          <span id="desk-status-text">DESK: ACTIVE (0/2 Losses)</span>
+        </div>
+        <div class="session-pill" id="news-pill" style="border-color: rgba(245, 185, 66, 0.4); color: var(--gold);" title="Economic News Status">
+          <span class="news-dot" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--gold); margin-right:6px;"></span>
+          <span id="news-status-text">USD NEWS: CLEAR</span>
+        </div>
         <div class="session-pill" style="border-color: rgba(54, 211, 153, 0.4); color: var(--green);" title="Auto-polling real market every 60s">
           <span class="pulse-dot"></span>
           <span>FORWARD TESTING: LIVE</span>
@@ -66,6 +74,9 @@
           <span class="session-dot"></span>
           <span id="session-name">CHECKING SESSION…</span>
         </div>
+        <button id="btn-order-ticket" class="btn-primary" style="background: linear-gradient(135deg, #10b981 0%, #059669 100%);" title="View Institutional Order Ticket & MT5 Code">
+          📋 Order Ticket
+        </button>
         <button id="btn-cycle" class="btn-primary" title="Trigger Strategy Evaluation">
           ↻ Evaluate Now
         </button>
@@ -158,6 +169,8 @@
             <label class="filter-check"><input type="checkbox" id="layer-ema50" checked> <span>EMA 50</span></label>
             <label class="filter-check"><input type="checkbox" id="layer-ema200" checked> <span>EMA 200</span></label>
             <label class="filter-check"><input type="checkbox" id="layer-fvg" checked> <span>FVG Zones</span></label>
+            <label class="filter-check"><input type="checkbox" id="layer-plan" checked> <span>SL / TP Levels</span></label>
+            <label class="filter-check"><input type="checkbox" id="layer-markers" checked> <span>Trade Markers</span></label>
           </div>
           <select id="chart-limit-select" class="filter-select-sm">
             <option value="100">100 Bars</option>
@@ -181,6 +194,9 @@
             <span class="pill-amber">● EMA 50</span>
             <span class="pill-purple">● EMA 200</span>
             <span class="pill-green">-- 5M FVG 50% CE</span>
+            <span style="color: #f5b942; font-size: 11px;">— Entry</span>
+            <span style="color: #ef4444; font-size: 11px;">— Stop Loss</span>
+            <span style="color: #22c55e; font-size: 11px;">— Take Profit</span>
           </div>
         </div>
         <div class="ohlc-header-bar" id="ohlc-bar">
@@ -287,6 +303,39 @@
         </div>
       </div>
 
+      <!-- Pending Limit Orders (Upcoming Trades Retracement Queue) -->
+      <div class="panel" id="pending-orders-panel" style="margin-bottom: 24px;">
+        <div class="panel-header">
+          <div>
+            <div class="p-tag">UPCOMING TRADES QUEUE</div>
+            <h3>Pending Limit Orders (FVG Retracement Queue)</h3>
+          </div>
+          <span class="badge badge-warning" id="pending-count-badge">0 Pending</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>SYMBOL</th>
+                <th>SIDE</th>
+                <th>SIGNAL TIME (UTC)</th>
+                <th>ENTRY CE (50%)</th>
+                <th>FVG BOUNDARY</th>
+                <th>STOP LOSS</th>
+                <th>TAKE PROFIT</th>
+                <th>LOTS (MT5)</th>
+                <th>TTL (BARS)</th>
+                <th>STATUS</th>
+              </tr>
+            </thead>
+            <tbody id="pending-orders-tbody">
+              <tr><td colspan="11" class="empty-state">No pending limit orders. The engine queues orders when all 7 gates align and waits up to 16 bars for FVG fill.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       <!-- Open Positions -->
       <div class="panel" id="open-positions-panel">
         <div class="panel-header">
@@ -368,7 +417,7 @@
           </button>
         </div>
         <div class="version-tag-badge" id="active-version-badge">
-          ACTIVE: V2 ADVANCED INSTITUTIONAL ($500 CAPITAL · 1% RISK · STEP TRAILING SL · NO 12:30-1:45 PM IST)
+          ACTIVE: V2 · STEP-LADDER TRAILING SL · REAL DUKASCOPY BID/ASK DATA
         </div>
       </div>
 
@@ -650,6 +699,69 @@
       </div>
     </footer>
   </main>
+
+  <!-- Modal: Institutional Order Ticket -->
+  <div id="modal-order-ticket" style="display:none; position:fixed; inset:0; background:rgba(10,12,18,0.85); backdrop-filter:blur(6px); z-index:9999; align-items:center; justify-content:center;">
+    <div style="background:#161b26; border:1px solid rgba(245,185,66,0.3); border-radius:12px; width:92%; max-width:680px; padding:24px; box-shadow:0 20px 40px rgba(0,0,0,0.6);">
+      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid rgba(255,255,255,0.08); padding-bottom:12px; margin-bottom:18px;">
+        <div>
+          <div style="font-size:0.75rem; letter-spacing:1.5px; color:var(--gold); font-weight:700;">INSTITUTIONAL EXECUTION DESK</div>
+          <h2 style="font-size:1.3rem; margin:4px 0 0; color:#fff;">Forex Gold (XAU/USD) Order Ticket</h2>
+        </div>
+        <button id="btn-close-ticket-modal" style="background:transparent; border:none; color:#888; font-size:1.6rem; cursor:pointer; line-height:1;">&times;</button>
+      </div>
+
+      <div style="display:grid; grid-template-columns:repeat(4, 1fr); gap:12px; margin-bottom:18px;">
+        <div style="background:rgba(255,255,255,0.03); padding:12px; border-radius:8px; border:1px solid rgba(255,255,255,0.06);">
+          <div style="font-size:0.7rem; color:#888;">ORDER TYPE</div>
+          <div id="ticket-side" style="font-size:1.1rem; font-weight:800; color:#10b981; margin-top:4px;">BUY LIMIT</div>
+        </div>
+        <div style="background:rgba(255,255,255,0.03); padding:12px; border-radius:8px; border:1px solid rgba(255,255,255,0.06);">
+          <div style="font-size:0.7rem; color:#888;">STANDARD LOTS</div>
+          <div id="ticket-lots" style="font-size:1.1rem; font-weight:800; color:var(--gold); margin-top:4px;">0.22 Lots</div>
+        </div>
+        <div style="background:rgba(255,255,255,0.03); padding:12px; border-radius:8px; border:1px solid rgba(255,255,255,0.06);">
+          <div style="font-size:0.7rem; color:#888;">RISK (USD)</div>
+          <div id="ticket-risk" style="font-size:1.1rem; font-weight:800; color:#ef4444; margin-top:4px;">$100.00 (1%)</div>
+        </div>
+        <div style="background:rgba(255,255,255,0.03); padding:12px; border-radius:8px; border:1px solid rgba(255,255,255,0.06);">
+          <div style="font-size:0.7rem; color:#888;">REWARD:RISK</div>
+          <div id="ticket-rr" style="font-size:1.1rem; font-weight:800; color:#10b981; margin-top:4px;">2.40R</div>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:12px; margin-bottom:18px;">
+        <div style="background:rgba(255,255,255,0.02); padding:10px; border-radius:6px;">
+          <div style="font-size:0.7rem; color:#888;">LIMIT ENTRY</div>
+          <div id="ticket-entry" style="font-family:'DM Mono', monospace; font-size:1.05rem; font-weight:600; color:#fff;">$2,685.20</div>
+        </div>
+        <div style="background:rgba(255,255,255,0.02); padding:10px; border-radius:6px;">
+          <div style="font-size:0.7rem; color:#888;">STOP LOSS</div>
+          <div id="ticket-sl" style="font-family:'DM Mono', monospace; font-size:1.05rem; font-weight:600; color:#ef4444;">$2,680.70</div>
+        </div>
+        <div style="background:rgba(255,255,255,0.02); padding:10px; border-radius:6px;">
+          <div style="font-size:0.7rem; color:#888;">TAKE PROFIT</div>
+          <div id="ticket-tp" style="font-family:'DM Mono', monospace; font-size:1.05rem; font-weight:600; color:#10b981;">$2,696.00</div>
+        </div>
+      </div>
+
+      <div style="margin-bottom:14px;">
+        <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
+          <span style="font-size:0.75rem; color:#aaa; font-weight:600;">MetaTrader 5 (MT5 Python Script)</span>
+          <button id="btn-copy-mt5" class="btn-outline-sm" style="font-size:0.75rem; padding:2px 8px; cursor:pointer;">Copy Code</button>
+        </div>
+        <pre id="ticket-mt5-code" style="background:#0c0e14; border:1px solid rgba(255,255,255,0.08); border-radius:6px; padding:12px; font-family:'DM Mono', monospace; font-size:0.75rem; color:#a7f3d0; overflow-x:auto; max-height:140px; margin:0;"></pre>
+      </div>
+
+      <div>
+        <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
+          <span style="font-size:0.75rem; color:#aaa; font-weight:600;">Webhook JSON (TradingView / Bot Bridge)</span>
+          <button id="btn-copy-webhook" class="btn-outline-sm" style="font-size:0.75rem; padding:2px 8px; cursor:pointer;">Copy JSON</button>
+        </div>
+        <pre id="ticket-webhook-json" style="background:#0c0e14; border:1px solid rgba(255,255,255,0.08); border-radius:6px; padding:12px; font-family:'DM Mono', monospace; font-size:0.75rem; color:#fde047; overflow-x:auto; max-height:100px; margin:0;"></pre>
+      </div>
+    </div>
+  </div>
 
   <script src="/static/app.js?v=2.2"></script>
 </body>

@@ -1,0 +1,15 @@
+[Unit]
+Description=Gold SMC price collector and paper-trading engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=__USER__
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=__APP_DIR__/.env
+ExecStart=__APP_DIR__/venv/bin/python -m app.main run-collector
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

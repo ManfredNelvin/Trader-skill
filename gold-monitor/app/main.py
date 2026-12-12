@@ -5,7 +5,7 @@ import argparse
 import logging
 from app.config import WEB_HOST, WEB_PORT, GOLD_SYMBOL, BENCHMARK_SYMBOL
 from app.database.db import init_db, log_run
-from app.web.routes import app, ensure_initial_market_data, run_collection_cycle
+from app.web.routes import app, ensure_initial_market_data, run_collection_cycle, ensure_background_collector_running
 from app.backtest.runner import run_one_year_backtest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -67,6 +67,7 @@ def main():
     elif args.command == "web":
         init_db()
         ensure_initial_market_data()
+        ensure_background_collector_running()
         print(f"Starting Gold SMC Monitor on http://{args.host}:{args.port}")
         app.run(host=args.host, port=args.port, debug=False)
 
